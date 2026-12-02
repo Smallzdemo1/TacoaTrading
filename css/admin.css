@@ -153,7 +153,65 @@ tr.voided td:not(:last-child) { text-decoration: line-through; }
 }
 .toast.error { background: var(--danger); }
 
+.filter-box { margin-bottom: 12px; }
+.filter-box > summary {
+  cursor: pointer; font-weight: 600; color: var(--primary-dark); padding: 6px 0; list-style-position: inside;
+}
+.filter-box[open] > summary { margin-bottom: 8px; }
+
 @media (max-width: 640px) {
-  .topbar { padding: 10px 12px; }
-  .panel { padding: 16px 12px 60px; }
+  /* Slim sticky header; tabs become one swipeable row */
+  .topbar { position: sticky; top: 0; z-index: 40; padding: max(8px, env(safe-area-inset-top)) 12px 0; gap: 8px; }
+  .brand { flex: 1; }
+  .topbar .btn-ghost { padding: 6px 10px; font-size: .82rem; }
+  .tabs {
+    order: 3; flex: 0 0 calc(100% + 24px); margin: 0 -12px; padding: 0 12px 8px;
+    flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs button { flex: 0 0 auto; white-space: nowrap; padding: 8px 12px; }
+
+  .panel { padding: 14px 12px 80px; }
+  .card { padding: 14px; }
+  .stats { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat .value { font-size: 1.25rem; }
+
+  /* 16px stops iPhone zooming into fields; bigger tap targets */
+  input, select, textarea { font-size: 16px; padding: 10px; }
+  .btn { min-height: 44px; }
+  .btn-small { min-height: 40px; padding: 8px 12px; }
+  .form-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+  .form-actions .btn-primary { flex: 1 1 auto; }
+  .range .field { min-width: 0; flex: 1 1 140px; }
+
+  /* Tables become a stack of cards: one card per row, "label  value" per line */
+  .table-wrap { overflow: visible; }
+  .table-wrap table, .table-wrap tbody, .table-wrap tr, .table-wrap td { display: block; width: 100%; }
+  .table-wrap thead { display: none; }
+  .table-wrap tr {
+    background: var(--white); border: 1px solid var(--border); border-radius: 10px;
+    padding: 4px 12px; margin-bottom: 10px;
+  }
+  .table-wrap td {
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+    padding: 7px 0; border-bottom: 1px solid #edf4f0; text-align: right; white-space: normal;
+  }
+  .table-wrap td:last-child { border-bottom: 0; }
+  .table-wrap td::before {
+    content: attr(data-label); flex: 0 0 auto; max-width: 40%; text-align: left;
+    color: var(--muted); font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; padding-top: 2px;
+  }
+  .table-wrap td:not([data-label])::before { content: none; }
+  .table-wrap td:not([data-label]) { justify-content: flex-end; }
+  .table-wrap td:empty { display: none; }
+  .table-wrap td > * { min-width: 0; }
+  .table-wrap td:first-child { font-weight: 600; }
+  .table-wrap tr.total { border: 2px solid var(--primary-dark); }
+  .table-wrap tr.total td { border-top: 0; }
+  /* Total / Paid / Balance: one plain line, no column labels */
+  .table-wrap tr.total, .table-wrap tr.summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .table-wrap tr.total td, .table-wrap tr.summary td { width: auto; border: 0; }
+  .table-wrap tr.total td::before, .table-wrap tr.summary td::before { content: none; }
+  .msg-cell { max-width: none; text-align: left; }
+  .void-note { max-width: none; text-align: right; }
 }

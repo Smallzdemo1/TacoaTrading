@@ -73,7 +73,8 @@
       h('tbody', {}, rows.map(function (cells) {
         var cls = cells.rowClass || '';
         return h('tr', { class: cls }, cells.map(function (c, i) {
-          return h('td', { class: numCols.indexOf(i) > -1 ? 'num' : '' }, c);
+          // data-label lets phones show each row as a card of "label: value" lines
+          return h('td', { class: numCols.indexOf(i) > -1 ? 'num' : '', 'data-label': headers[i] || null }, c);
         }));
       }))
     ));
@@ -448,7 +449,8 @@
       return h('button', { type: 'button', class: 'btn btn-small', onclick: function () { apply(f, t); } }, label);
     }
 
-    return h('form', { class: 'range history-filter', onsubmit: function (e) { e.preventDefault(); apply(from.value, to.value); } },
+    var hasFilter = !!(s.from || s.to || s.status || extra.some(function (x) { return s[x.key]; }));
+    var form = h('form', { class: 'range history-filter', onsubmit: function (e) { e.preventDefault(); apply(from.value, to.value); } },
       field('From', from), field('To', to), field('Month', month), field('Year', year), withVoids ? field('Show', status) : null,
       extra.map(function (x) { return field(x.label, x.el); }),
       h('button', { type: 'submit', class: 'btn btn-primary' }, 'Apply'),
@@ -457,7 +459,12 @@
         preset('Last month', isoDay(new Date(now.getFullYear(), now.getMonth() - 1, 1)), isoDay(new Date(now.getFullYear(), now.getMonth(), 0))),
         preset('This year', isoDay(new Date(now.getFullYear(), 0, 1)), isoDay(now)),
         preset('All time', '', '')));
+    // Folded away on phones unless a filter is in use; always open on larger screens.
+    return h('details', { class: 'filter-box', open: hasFilter || !phoneScreen() },
+      h('summary', {}, hasFilter ? 'Filters (on)' : 'Filters'), form);
   }
+
+  function phoneScreen() { return window.matchMedia('(max-width: 640px)').matches; }
 
   function historyFooter(tab, shown, total) {
     var s = hist(tab);
@@ -1733,8 +1740,8 @@
       return [itemLabel(l.description, lineDetail(l)), qtyFmt(l.qty), money(l.unit_price), money(l.total_amount)];
     });
     var totalRow = ['Total', '', '', money(j.total_amount)]; totalRow.rowClass = 'total'; rows.push(totalRow);
-    rows.push(['Paid', '', '', money(paid)]);
-    var balRow = ['Balance due', '', '', h('strong', { class: balance > 0 ? 'neg' : 'pos' }, money(balance))]; rows.push(balRow);
+    var paidRow = ['Paid', '', '', money(paid)]; paidRow.rowClass = 'summary'; rows.push(paidRow);
+    var balRow = ['Balance due', '', '', h('strong', { class: balance > 0 ? 'neg' : 'pos' }, money(balance))]; balRow.rowClass = 'summary'; rows.push(balRow);
 
     var actions = [
       h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { buildPdf(spec).save(spec.fileName); } },
@@ -2045,7 +2052,10 @@
     current = name;
     if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
     Array.prototype.forEach.call(document.querySelectorAll('#tabs button'), function (b) {
-      b.classList.toggle('active', b.getAttribute('data-tab') === name);
+      var on = b.getAttribute('data-tab') === name;
+      b.classList.toggle('active', on);
+      // keep the active tab visible in the swipeable tab row on phones
+      if (on && phoneScreen() && b.scrollIntoView) b.scrollIntoView({ inline: 'center', block: 'nearest' });
     });
     return TABS[name]().catch(function (err) {
       panel.replaceChildren(h('p', { class: 'form-error' }, 'Could not load this section: ' + ((err && err.message) || 'unknown error')));

@@ -46,6 +46,10 @@ h3 { font-size: 1.05rem; }
 .btn-ghost:hover { background: rgba(255,255,255,.12); }
 .btn-small { padding: 5px 10px; font-size: .85rem; background: var(--primary-pale); color: var(--primary-dark); border: 1px solid var(--border); }
 .btn-small:hover { background: var(--border); }
+.btn-danger { background: var(--danger); color: var(--white); }
+.btn-danger:hover:not(:disabled) { background: #8c1d17; }
+.btn-danger-outline { background: var(--white); color: var(--danger); border-color: var(--danger); }
+.btn-danger-outline:hover { background: var(--danger-pale); }
 
 /* Login */
 .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
@@ -117,6 +121,21 @@ tr.total td { font-weight: 700; border-top: 2px solid var(--primary-dark); }
 .range { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-bottom: 16px; }
 .range .field { min-width: 150px; }
 .msg-cell { max-width: 360px; white-space: pre-wrap; word-break: break-word; }
+
+/* Voids */
+tr.voided td { color: var(--muted); }
+tr.voided td:not(:last-child) { text-decoration: line-through; }
+.void-note { max-width: 260px; font-size: .85rem; }
+.void-note .muted { margin-top: 4px; word-break: break-word; }
+.void-dialog {
+  width: min(480px, 92vw); border: 1px solid var(--border); border-radius: 14px;
+  padding: 22px; color: var(--text); box-shadow: 0 12px 40px rgba(0,0,0,.25);
+}
+.void-dialog::backdrop { background: rgba(23,42,31,.45); }
+.void-dialog h3 { margin: 0 0 10px; color: var(--danger); }
+.void-dialog .void-details { margin: 0 0 6px; padding-left: 18px; }
+.void-dialog .field { margin-top: 14px; }
+.void-dialog .form-error { margin-top: 10px; }
 
 /* Toast */
 .toast {

@@ -228,6 +228,74 @@
     });
   }
 
+  // ------------------------------------------------------------------- voids
+  // Records are never deleted. A void reverses the stock and money effect and
+  // keeps the reason in the voids table. Must match the window in admin.sql.
+  var VOID_DAYS = 30;
+  var VOID_EMBED = 'voids(reason, voided_by, voided_at)';
+
+  function canVoid(row) {
+    return !row.voided_at && new Date(row.created_at).getTime() > Date.now() - VOID_DAYS * 864e5;
+  }
+
+  // Opens a dialog that requires a reason, then calls the void function.
+  // opts: { title, details: [text], effect, rpc, params }
+  function openVoidDialog(opts) {
+    var reason = h('textarea', { required: true, minlength: 5, maxlength: 500, rows: 3,
+      placeholder: 'e.g. Wrong quantity entered, should have been 12 sqm' });
+    var error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    var confirmBtn = h('button', { type: 'submit', class: 'btn btn-danger' }, 'Void');
+    var dlg = h('dialog', { class: 'void-dialog' });
+
+    function close() { dlg.close(); }
+    dlg.addEventListener('close', function () { dlg.remove(); });
+
+    dlg.append(h('form', { onsubmit: function (e) {
+      e.preventDefault();
+      var text = reason.value.trim();
+      if (text.length < 5) { error.textContent = 'Please explain why (at least 5 characters).'; error.hidden = false; return; }
+      confirmBtn.disabled = true;
+      error.hidden = true;
+      db.rpc(opts.rpc, Object.assign({ p_reason: text }, opts.params)).then(must).then(function () {
+        close();
+        toast(opts.title + ' voided. The reason has been saved.', 'ok');
+        return showTab(current);
+      }).catch(function (err) {
+        error.textContent = (err && err.message) || 'Could not void this record.';
+        error.hidden = false;
+        confirmBtn.disabled = false;
+      });
+    } },
+      h('h3', {}, 'Void ' + opts.title.toLowerCase()),
+      h('ul', { class: 'void-details' }, opts.details.map(function (d) { return h('li', {}, d); })),
+      h('p', { class: 'hint' }, opts.effect),
+      field('Reason for voiding (kept for audit)', reason),
+      error,
+      h('div', { class: 'form-actions' },
+        confirmBtn,
+        h('button', { type: 'button', class: 'btn btn-small', onclick: close }, 'Cancel'))));
+
+    document.body.append(dlg);
+    dlg.showModal();
+    reason.focus();
+  }
+
+  // Last table cell: a Void button, or the void badge and reason once voided.
+  function voidCell(row, onVoid) {
+    if (row.voided_at) {
+      var v = row.voids || {};
+      return h('div', { class: 'void-note' }, h('span', { class: 'badge bad' }, 'Voided'),
+        v.reason ? h('div', { class: 'muted' }, v.reason) : null,
+        v.voided_by ? h('div', { class: 'muted' }, v.voided_by + ', ' + fmtDate(row.voided_at)) : null);
+    }
+    return canVoid(row) ? h('button', { type: 'button', class: 'btn btn-small', onclick: onVoid }, 'Void') : '';
+  }
+
+  function voidedRow(cells, row) {
+    if (row.voided_at) cells.rowClass = 'voided';
+    return cells;
+  }
+
   function dayRange(fromStr, toStr) {
     // Inclusive dates from the pickers -> [from, to) timestamps in local time.
     var from = null;
@@ -370,7 +438,7 @@
 
   function fetchReceipt(id) {
     return db.from('receipts')
-      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name))')
+      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name)), ' + VOID_EMBED)
       .eq('id', id).single().then(must);
   }
 
@@ -382,7 +450,7 @@
   function receiptSpec(r) {
     var f = firstName(r.customer_name);
     return {
-      title: 'RECEIPT',
+      title: r.voided_at ? 'RECEIPT (VOID)' : 'RECEIPT',
       number: receiptNo(r.receipt_no),
       dateLine: fmtDate(r.created_at),
       who: [r.customer_name || 'Walk-in customer', r.customer_phone, r.customer_email].filter(Boolean),
@@ -511,14 +579,42 @@
     totalRow.rowClass = 'total';
     rows.push(totalRow);
 
+    var closeBtn = h('button', { type: 'button', class: 'btn btn-small', onclick: function () { viewingReceipt = null; showTab('sales'); } }, 'Close');
+    var meta = h('p', { class: 'muted' }, fmtDate(r.created_at) + ' \u00b7 ' +
+      (r.customer_name || 'Walk-in customer') + (r.customer_phone ? ' \u00b7 ' + r.customer_phone : ''));
+    var itemsTable = table(['Item', 'Qty (sqm)', 'Price / sqm', 'Amount'], rows, [1, 2, 3]);
+
+    if (r.voided_at) {
+      var v = r.voids || {};
+      return card('Receipt ' + receiptNo(r.receipt_no) + ' (voided)',
+        h('p', { class: 'form-error' }, 'Voided ' + fmtDate(r.voided_at) + (v.voided_by ? ' by ' + v.voided_by : '') +
+          '. Reason: ' + (v.reason || '\u2014') + '. The items went back into stock and the sale was reversed in the accounts.'),
+        meta, itemsTable,
+        h('div', { class: 'form-actions' },
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () { buildPdf(receiptSpec(r)).save(receiptPdfName(r)); } }, 'Download voided PDF'),
+          closeBtn));
+    }
+
+    var voidBtn = canVoid(r) ? h('button', { type: 'button', class: 'btn btn-small btn-danger-outline', onclick: function () {
+      openVoidDialog({
+        title: 'Receipt',
+        details: [receiptNo(r.receipt_no) + ' \u00b7 ' + fmtDate(r.created_at), (r.customer_name || 'Walk-in customer'),
+          lines.length + (lines.length === 1 ? ' item' : ' items') + ', total ' + money(r.total_amount)],
+        effect: 'Puts every item on this receipt back into stock and takes ' + money(r.total_amount) +
+          ' off sales. The receipt is kept but marked VOID, and can no longer be emailed.',
+        rpc: 'void_receipt',
+        params: { p_receipt_id: r.id }
+      });
+    } }, 'Void receipt') : null;
+
     return card('Receipt ' + receiptNo(r.receipt_no),
-      h('p', { class: 'muted' }, fmtDate(r.created_at) + ' \u00b7 ' +
-        (r.customer_name || 'Walk-in customer') + (r.customer_phone ? ' \u00b7 ' + r.customer_phone : '')),
-      table(['Item', 'Qty (sqm)', 'Price / sqm', 'Amount'], rows, [1, 2, 3]),
+      meta,
+      itemsTable,
       h('div', { class: 'form-actions' },
         h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { buildPdf(receiptSpec(r)).save(receiptPdfName(r)); } }, 'Download PDF'),
         h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { shareOnWhatsApp(receiptSpec(r)); } }, 'Send on WhatsApp'),
-        h('button', { type: 'button', class: 'btn btn-small', onclick: function () { viewingReceipt = null; showTab('sales'); } }, 'Close')),
+        closeBtn,
+        voidBtn),
       h('div', { class: 'form-grid', style: 'margin-top:14px' },
         field('Email to', emailIn), h('div', {}, sendBtn)),
       r.emailed_at ? h('p', { class: 'hint' }, 'Last emailed ' + fmtDate(r.emailed_at) + '.') : null,
@@ -528,7 +624,7 @@
   function renderSales() {
     return Promise.all([
       loadProducts(),
-      db.from('receipts').select('id, receipt_no, customer_name, total_amount, created_at, emailed_at')
+      db.from('receipts').select('id, receipt_no, customer_name, total_amount, created_at, emailed_at, voided_at')
         .order('created_at', { ascending: false }).limit(50),
       viewingReceipt ? fetchReceipt(viewingReceipt) : Promise.resolve(null)
     ]).then(function (res) {
@@ -591,11 +687,11 @@
       redrawCart();
 
       var rows = history.map(function (r) {
-        return [receiptNo(r.receipt_no), fmtDate(r.created_at), r.customer_name || '\u2014', money(r.total_amount),
-          r.emailed_at ? h('span', { class: 'badge' }, 'Emailed') : '',
+        return voidedRow([receiptNo(r.receipt_no), fmtDate(r.created_at), r.customer_name || '\u2014', money(r.total_amount),
+          r.voided_at ? h('span', { class: 'badge bad' }, 'Voided') : r.emailed_at ? h('span', { class: 'badge' }, 'Emailed') : '',
           h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
             viewingReceipt = r.id; showTab('sales'); window.scrollTo(0, 0);
-          } }, 'View')];
+          } }, 'View')], r);
       });
 
       panel.replaceChildren(
@@ -612,7 +708,7 @@
   function renderPurchases() {
     return Promise.all([
       loadProducts(),
-      db.from('purchases').select('*, inventory(product_name)').order('created_at', { ascending: false }).limit(100)
+      db.from('purchases').select('*, inventory(product_name), ' + VOID_EMBED).order('created_at', { ascending: false }).limit(100)
     ]).then(function (res) {
       var history = must(res[1]);
       var product = productSelect(true);
@@ -639,11 +735,24 @@
       panel.replaceChildren(
         h('h2', {}, 'Purchases'),
         card('Receive stock', form),
-        card('Recent purchases', table(['Date', 'Product', 'Qty (sqm)', 'Cost / sqm', 'Total', 'Supplier'],
+        card('Recent purchases', table(['Date', 'Product', 'Qty (sqm)', 'Cost / sqm', 'Total', 'Supplier', ''],
           history.map(function (p) {
-            return [fmtDate(p.created_at), p.inventory ? p.inventory.product_name : '—', qtyFmt(p.qty_bought),
-              money(p.unit_cost), money(p.total_cost), p.supplier || '—'];
-          }), [2, 3, 4]))
+            var name = p.inventory ? p.inventory.product_name : '—';
+            return voidedRow([fmtDate(p.created_at), name, qtyFmt(p.qty_bought),
+              money(p.unit_cost), money(p.total_cost), p.supplier || '—',
+              voidCell(p, function () {
+                openVoidDialog({
+                  title: 'Purchase',
+                  details: [fmtDate(p.created_at), qtyFmt(p.qty_bought) + ' sqm of ' + name + ' @ ' + money(p.unit_cost),
+                    'Total ' + money(p.total_cost) + (p.supplier ? ' from ' + p.supplier : '')],
+                  effect: 'Removes ' + qtyFmt(p.qty_bought) + ' sqm from stock, recalculates the average cost and reverses ' +
+                    money(p.total_cost) + ' in the ledger. Not possible if some of this stock has already been sold.',
+                  rpc: 'void_purchase',
+                  params: { p_purchase_id: p.id }
+                });
+              })], p);
+          }), [2, 3, 4])),
+        h('p', { class: 'hint' }, 'Entered something by mistake? Use Void (within ' + VOID_DAYS + ' days). Records are never deleted; the reason is kept for audit.')
       );
     });
   }
@@ -662,11 +771,17 @@
     'return': 'Adds stock back. Record any refund under Accounting as an expense.',
     manual_adjustment: 'Use a negative number to remove stock. No accounting entry is made.'
   };
+  var ADJ_VOID_EFFECTS = {
+    breakage: 'Puts the stock back and reverses the write-off in the accounts.',
+    loss: 'Puts the stock back and reverses the write-off in the accounts.',
+    'return': 'Takes the returned stock back out again.',
+    manual_adjustment: 'Undoes this stock count correction.'
+  };
 
   function renderAdjustments() {
     return Promise.all([
       loadProducts(),
-      db.from('stock_adjustments').select('*, inventory(product_name)').order('created_at', { ascending: false }).limit(100)
+      db.from('stock_adjustments').select('*, inventory(product_name), ' + VOID_EMBED).order('created_at', { ascending: false }).limit(100)
     ]).then(function (res) {
       var history = must(res[1]);
       var product = productSelect(true);
@@ -690,12 +805,24 @@
       panel.replaceChildren(
         h('h2', {}, 'Breakages & Loss'),
         card('Record a stock adjustment', form),
-        card('Recent adjustments', table(['Date', 'Product', 'Type', 'Qty (sqm)', 'Reason'],
+        card('Recent adjustments', table(['Date', 'Product', 'Type', 'Qty (sqm)', 'Reason', ''],
           history.map(function (a) {
-            return [fmtDate(a.created_at), a.inventory ? a.inventory.product_name : '—',
-              h('span', { class: 'badge ' + (a.adjustment_type === 'breakage' || a.adjustment_type === 'loss' ? 'bad' : '') }, ADJ_LABELS[a.adjustment_type] || a.adjustment_type),
-              qtyFmt(a.qty), a.reason || '—'];
-          }), [3]))
+            var name = a.inventory ? a.inventory.product_name : '—';
+            var label = ADJ_LABELS[a.adjustment_type] || a.adjustment_type;
+            return voidedRow([fmtDate(a.created_at), name,
+              h('span', { class: 'badge ' + (a.adjustment_type === 'breakage' || a.adjustment_type === 'loss' ? 'bad' : '') }, label),
+              qtyFmt(a.qty), a.reason || '—',
+              voidCell(a, function () {
+                openVoidDialog({
+                  title: 'Adjustment',
+                  details: [fmtDate(a.created_at), label + ': ' + qtyFmt(a.qty) + ' sqm of ' + name, a.reason || ''].filter(Boolean),
+                  effect: ADJ_VOID_EFFECTS[a.adjustment_type] || 'Reverses this stock change.',
+                  rpc: 'void_adjustment',
+                  params: { p_adjustment_id: a.id }
+                });
+              })], a);
+          }), [3])),
+        h('p', { class: 'hint' }, 'Entered something by mistake? Use Void (within ' + VOID_DAYS + ' days). Records are never deleted; the reason is kept for audit.')
       );
     });
   }
@@ -716,13 +843,18 @@
     var ledgerQuery = db.from('accounting_entries').select('*').order('created_at', { ascending: false }).limit(200);
     if (r.from) ledgerQuery = ledgerQuery.gte('created_at', r.from);
     if (r.to) ledgerQuery = ledgerQuery.lt('created_at', r.to);
+    var voidsQuery = db.from('voids').select('*').order('voided_at', { ascending: false }).limit(100);
+    if (r.from) voidsQuery = voidsQuery.gte('voided_at', r.from);
+    if (r.to) voidsQuery = voidsQuery.lt('voided_at', r.to);
 
     return Promise.all([
       db.rpc('accounting_report', { p_from: r.from, p_to: r.to }),
-      ledgerQuery
+      ledgerQuery,
+      voidsQuery
     ]).then(function (res) {
       var rep = must(res[0])[0];
       var ledger = must(res[1]);
+      var voids = must(res[2]);
 
       var from = h('input', { type: 'date', value: range.from || '' });
       var to = h('input', { type: 'date', value: range.to || '' });
@@ -775,9 +907,26 @@
           ledger.map(function (l) {
             return [fmtDate(l.created_at), l.entry_type.replace('_', ' '), l.description || '—',
               h('span', { class: Number(l.amount) < 0 ? 'neg' : 'pos' }, money(l.amount))];
-          }), [3]))
+          }), [3])),
+        card('Voids log (in period)', table(['Voided', 'What', 'Originally entered', 'Reason', 'By'],
+          voids.map(function (v) {
+            return [fmtDate(v.voided_at), voidSubject(v), v.snapshot && v.snapshot.created_at ? fmtDate(v.snapshot.created_at) : '\u2014',
+              v.reason, v.voided_by];
+          })))
       );
     });
+  }
+
+  // One-line description of a voided record, from the snapshot taken when it was voided.
+  function voidSubject(v) {
+    var s = v.snapshot || {};
+    if (v.entity_type === 'purchase') {
+      return 'Purchase: ' + qtyFmt(s.qty_bought) + ' sqm ' + (s.product_name || '') + ' (' + money(s.total_cost) + ')';
+    }
+    if (v.entity_type === 'receipt') {
+      return 'Receipt ' + receiptNo(s.receipt_no) + ' (' + money(s.total_amount) + (s.customer_name ? ', ' + s.customer_name : '') + ')';
+    }
+    return (ADJ_LABELS[s.adjustment_type] || 'Adjustment') + ': ' + qtyFmt(s.qty) + ' sqm ' + (s.product_name || '');
   }
 
   // ------------------------------------------------------------------- leads

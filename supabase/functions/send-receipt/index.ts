@@ -74,10 +74,11 @@ Deno.serve(async (req) => {
     // The receipt content always comes from the database, never from the request.
     const { data: receipt, error: receiptError } = await admin
       .from('receipts')
-      .select('id, receipt_no, customer_name, total_amount, created_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name))')
+      .select('id, receipt_no, customer_name, total_amount, created_at, voided_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name))')
       .eq('id', receiptId)
       .single();
     if (receiptError || !receipt) return json(404, { ok: false, error: 'Receipt not found.' });
+    if (receipt.voided_at) return json(409, { ok: false, error: 'This receipt has been voided and cannot be sent.' });
 
     const receiptNo = 'TAC-' + String(receipt.receipt_no).padStart(6, '0');
     const dateText = new Date(receipt.created_at).toLocaleString('en-GB', {

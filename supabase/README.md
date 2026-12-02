@@ -67,6 +67,8 @@ Quotes (Quotes tab, or "Create quote" on an enquiry) are emailed with `send-quot
 supabase functions deploy send-quote
 ```
 
+Mistakes are fixed with **Void**, never by deleting. Purchases, sales receipts and stock adjustments from the last 30 days can be voided from their tab. A reason is required. The void reverses the stock and money effect with an opposite ledger entry dated today. The original stays visible, crossed out, and the reason, who voided it and a snapshot are kept in the `voids` table (Accounting tab > Voids log). A purchase can't be voided once part of that stock has been sold. After changing `admin.sql`, re-run it and redeploy `send-receipt` so voided receipts can't be emailed.
+
 Open `admin.html` and sign in.
 
 ## 7) Useful tables for the business
@@ -77,5 +79,6 @@ Open `admin.html` and sign in.
 - `sales` — inventory sold
 - `stock_adjustments` — breakages, losses, returns
 - `accounting_entries` — ledger-style accounting tracking
+- `voids` — audit log of voided purchases, receipts and adjustments (reason, who, when, snapshot)
 
 This gives you a real starting point for customer enquiries, stock control, and basic accounting without building a full custom ERP immediately.

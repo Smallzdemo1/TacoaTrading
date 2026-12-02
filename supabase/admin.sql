@@ -77,6 +77,33 @@ alter table public.accounting_entries drop constraint if exists accounting_entri
 alter table public.accounting_entries add constraint accounting_entries_entry_type_check
   check (entry_type in ('sale', 'purchase', 'breakage', 'loss', 'manual_adjustment', 'expense', 'income'));
 
+-- Cost per sqm at the time of a breakage/loss, so a void reverses the exact write-off.
+alter table public.stock_adjustments add column if not exists unit_cost numeric(12,2);
+
+-- Voids: mistakes are never deleted. A void reverses the stock and money effect,
+-- marks the original row, and keeps the reason and a snapshot here for audit.
+-- Written only by the void_* functions; admins can read; nobody can edit or delete.
+create table if not exists public.voids (
+  id uuid primary key default gen_random_uuid(),
+  entity_type text not null check (entity_type in ('purchase', 'receipt', 'adjustment')),
+  entity_id uuid not null,
+  reason text not null check (char_length(trim(reason)) between 5 and 500),
+  voided_by text not null,
+  snapshot jsonb not null,
+  voided_at timestamptz not null default now(),
+  unique (entity_type, entity_id)
+);
+create index if not exists idx_voids_voided_at on public.voids(voided_at desc);
+alter table public.voids enable row level security;
+
+alter table public.purchases add column if not exists voided_at timestamptz;
+alter table public.purchases add column if not exists void_id uuid references public.voids(id);
+alter table public.receipts add column if not exists voided_at timestamptz;
+alter table public.receipts add column if not exists void_id uuid references public.voids(id);
+alter table public.sales add column if not exists voided_at timestamptz;
+alter table public.stock_adjustments add column if not exists voided_at timestamptz;
+alter table public.stock_adjustments add column if not exists void_id uuid references public.voids(id);
+
 -- ---------------------------------------------------------------------------
 -- Row level security: replace the old "any authenticated user" policies.
 -- Leads are inserted only by the submit-quote edge function (service role),
@@ -132,6 +159,9 @@ drop policy if exists "Admins read accounting" on public.accounting_entries;
 drop policy if exists "Admins insert accounting" on public.accounting_entries;
 create policy "Admins read accounting" on public.accounting_entries for select to authenticated using (public.is_admin());
 create policy "Admins insert accounting" on public.accounting_entries for insert to authenticated with check (public.is_admin());
+
+drop policy if exists "Admins read voids" on public.voids;
+create policy "Admins read voids" on public.voids for select to authenticated using (public.is_admin());
 
 -- ---------------------------------------------------------------------------
 -- Atomic operations. Each runs in one transaction and locks the product row,
@@ -318,8 +348,8 @@ begin
      set stock_on_hand = stock_on_hand + v_delta, updated_at = now()
    where id = p_product_id;
 
-  insert into public.stock_adjustments (product_id, adjustment_type, qty, reason)
-  values (p_product_id, p_type, p_qty, nullif(trim(p_reason), ''))
+  insert into public.stock_adjustments (product_id, adjustment_type, qty, reason, unit_cost)
+  values (p_product_id, p_type, p_qty, nullif(trim(p_reason), ''), v_inv.unit_cost)
   returning * into v_adj;
 
   if p_type in ('breakage', 'loss') then
@@ -360,7 +390,187 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Voids. Each reverses the original's stock and money effect in one
+-- transaction, stamps the original row and logs who, when and why.
+-- security definer because the ledger tables have no update policy; every
+-- function checks is_admin() itself. Reversals are dated now (when the
+-- mistake was found), like a correcting journal entry.
+-- Only records from the last 30 days can be voided.
+-- ---------------------------------------------------------------------------
+create or replace function public.void_purchase(p_purchase_id uuid, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_p public.purchases%rowtype;
+  v_inv public.inventory%rowtype;
+  v_void public.voids%rowtype;
+  v_reason text := trim(p_reason);
+  v_left numeric;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_p from public.purchases where id = p_purchase_id for update;
+  if not found then raise exception 'Purchase not found'; end if;
+  if v_p.voided_at is not null then raise exception 'This purchase is already voided'; end if;
+  if v_p.created_at < now() - interval '30 days' then
+    raise exception 'Purchases older than 30 days cannot be voided. Record a stock adjustment instead.';
+  end if;
+
+  select * into v_inv from public.inventory where id = v_p.product_id for update;
+  if not found then raise exception 'Product not found'; end if;
+  if v_inv.stock_on_hand < v_p.qty_bought then
+    raise exception 'Cannot void: only % sqm of % in stock but this purchase added % sqm. Some of it has already been sold.',
+      v_inv.stock_on_hand, v_inv.product_name, v_p.qty_bought;
+  end if;
+
+  -- undo the weighted average cost that record_purchase blended in
+  v_left := v_inv.stock_on_hand - v_p.qty_bought;
+  update public.inventory
+     set stock_on_hand = v_left,
+         unit_cost = case when v_left > 0
+                          then greatest(round((v_inv.stock_on_hand * v_inv.unit_cost - v_p.qty_bought * v_p.unit_cost) / v_left, 2), 0)
+                          else v_inv.unit_cost end,
+         updated_at = now()
+   where id = v_inv.id;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('purchase', v_p.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'),
+          to_jsonb(v_p) || jsonb_build_object('product_name', v_inv.product_name))
+  returning * into v_void;
+
+  update public.purchases set voided_at = v_void.voided_at, void_id = v_void.id where id = v_p.id;
+
+  insert into public.accounting_entries (entry_type, amount, description)
+  values ('purchase', v_p.total_cost,
+          format('VOID purchase: %s x %s @ %s. Reason: %s', v_p.qty_bought, v_inv.product_name, v_p.unit_cost, v_reason));
+
+  return v_void.id;
+end;
+$$;
+
+-- Voids a whole receipt: every line goes back into stock and the sale is reversed.
+create or replace function public.void_receipt(p_receipt_id uuid, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_r public.receipts%rowtype;
+  v_s public.sales%rowtype;
+  v_inv public.inventory%rowtype;
+  v_void public.voids%rowtype;
+  v_reason text := trim(p_reason);
+  v_lines jsonb;
+  v_total numeric(12,2);
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_r from public.receipts where id = p_receipt_id for update;
+  if not found then raise exception 'Receipt not found'; end if;
+  if v_r.voided_at is not null then raise exception 'This receipt is already voided'; end if;
+  if v_r.created_at < now() - interval '30 days' then
+    raise exception 'Receipts older than 30 days cannot be voided. Record a customer return instead.';
+  end if;
+
+  select coalesce(jsonb_agg(to_jsonb(s) || jsonb_build_object('product_name', i.product_name)), '[]'::jsonb),
+         coalesce(sum(s.total_amount), 0)
+    into v_lines, v_total
+    from public.sales s left join public.inventory i on i.id = s.product_id
+   where s.receipt_id = v_r.id;
+
+  -- stock comes back at the cost it left at, blended into the current average
+  for v_s in select * from public.sales where receipt_id = v_r.id for update loop
+    select * into v_inv from public.inventory where id = v_s.product_id for update;
+    if found then
+      update public.inventory
+         set unit_cost = round((v_inv.stock_on_hand * v_inv.unit_cost + v_s.qty_sold * v_s.unit_cost) / (v_inv.stock_on_hand + v_s.qty_sold), 2),
+             stock_on_hand = v_inv.stock_on_hand + v_s.qty_sold,
+             updated_at = now()
+       where id = v_inv.id;
+    end if;
+  end loop;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('receipt', v_r.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'),
+          to_jsonb(v_r) || jsonb_build_object('lines', v_lines))
+  returning * into v_void;
+
+  update public.receipts set voided_at = v_void.voided_at, void_id = v_void.id where id = v_r.id;
+  update public.sales set voided_at = v_void.voided_at where receipt_id = v_r.id;
+
+  insert into public.accounting_entries (entry_type, amount, description)
+  values ('sale', -v_total,
+          format('VOID receipt TAC-%s. Reason: %s', lpad(v_r.receipt_no::text, 6, '0'), v_reason));
+
+  return v_void.id;
+end;
+$$;
+
+create or replace function public.void_adjustment(p_adjustment_id uuid, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_a public.stock_adjustments%rowtype;
+  v_inv public.inventory%rowtype;
+  v_void public.voids%rowtype;
+  v_reason text := trim(p_reason);
+  v_delta numeric;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_a from public.stock_adjustments where id = p_adjustment_id for update;
+  if not found then raise exception 'Adjustment not found'; end if;
+  if v_a.voided_at is not null then raise exception 'This adjustment is already voided'; end if;
+  if v_a.created_at < now() - interval '30 days' then
+    raise exception 'Adjustments older than 30 days cannot be voided. Record a stock count correction instead.';
+  end if;
+
+  select * into v_inv from public.inventory where id = v_a.product_id for update;
+  if not found then raise exception 'Product not found'; end if;
+
+  -- opposite of record_adjustment: breakage/loss come back in, return/correction go back out
+  v_delta := case when v_a.adjustment_type in ('breakage', 'loss') then v_a.qty else -v_a.qty end;
+  if v_inv.stock_on_hand + v_delta < 0 then
+    raise exception 'Cannot void: % only has % sqm in stock, so it cannot go down by % sqm.',
+      v_inv.product_name, v_inv.stock_on_hand, -v_delta;
+  end if;
+
+  update public.inventory
+     set stock_on_hand = stock_on_hand + v_delta, updated_at = now()
+   where id = v_inv.id;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('adjustment', v_a.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'),
+          to_jsonb(v_a) || jsonb_build_object('product_name', v_inv.product_name))
+  returning * into v_void;
+
+  update public.stock_adjustments set voided_at = v_void.voided_at, void_id = v_void.id where id = v_a.id;
+
+  if v_a.adjustment_type in ('breakage', 'loss') then
+    -- older rows have no stored cost; fall back to the current cost
+    insert into public.accounting_entries (entry_type, amount, description)
+    values (v_a.adjustment_type, round(v_a.qty * coalesce(v_a.unit_cost, v_inv.unit_cost), 2),
+            format('VOID %s: %s x %s. Reason: %s', v_a.adjustment_type, v_a.qty, v_inv.product_name, v_reason));
+  end if;
+
+  return v_void.id;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Profit and loss for a period (p_to is exclusive; null = open ended)
+-- A voided sale or purchase counts in the period it happened and is taken
+-- back out in the period it was voided, matching the ledger reversal.
 -- ---------------------------------------------------------------------------
 create or replace function public.accounting_report(
   p_from timestamptz default null,
@@ -382,9 +592,12 @@ security invoker
 set search_path = public
 as $$
   with s as (
-    select coalesce(sum(total_amount), 0) as r, coalesce(sum(qty_sold * unit_cost), 0) as c
+    select
+      coalesce(sum(total_amount) filter (where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)), 0)
+        - coalesce(sum(total_amount) filter (where voided_at is not null and (p_from is null or voided_at >= p_from) and (p_to is null or voided_at < p_to)), 0) as r,
+      coalesce(sum(qty_sold * unit_cost) filter (where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)), 0)
+        - coalesce(sum(qty_sold * unit_cost) filter (where voided_at is not null and (p_from is null or voided_at >= p_from) and (p_to is null or voided_at < p_to)), 0) as c
     from public.sales
-    where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)
   ),
   a as (
     select
@@ -395,9 +608,10 @@ as $$
     where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)
   ),
   p as (
-    select coalesce(sum(total_cost), 0) as t
+    select
+      coalesce(sum(total_cost) filter (where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)), 0)
+        - coalesce(sum(total_cost) filter (where voided_at is not null and (p_from is null or voided_at >= p_from) and (p_to is null or voided_at < p_to)), 0) as t
     from public.purchases
-    where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)
   )
   select s.r, s.c, a.w, a.e, a.i, p.t,
          s.r - s.c - a.w,
@@ -414,6 +628,9 @@ revoke all on function public.record_purchase(uuid, numeric, numeric, text) from
 revoke all on function public.record_adjustment(uuid, text, numeric, text) from public, anon;
 revoke all on function public.record_expense(text, numeric, text) from public, anon;
 revoke all on function public.accounting_report(timestamptz, timestamptz) from public, anon;
+revoke all on function public.void_purchase(uuid, text) from public, anon;
+revoke all on function public.void_receipt(uuid, text) from public, anon;
+revoke all on function public.void_adjustment(uuid, text) from public, anon;
 
 grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid, text) to authenticated;
 grant execute on function public.record_sale_receipt(jsonb, text, text, text) to authenticated;
@@ -421,6 +638,9 @@ grant execute on function public.record_purchase(uuid, numeric, numeric, text) t
 grant execute on function public.record_adjustment(uuid, text, numeric, text) to authenticated;
 grant execute on function public.record_expense(text, numeric, text) to authenticated;
 grant execute on function public.accounting_report(timestamptz, timestamptz) to authenticated;
+grant execute on function public.void_purchase(uuid, text) to authenticated;
+grant execute on function public.void_receipt(uuid, text) to authenticated;
+grant execute on function public.void_adjustment(uuid, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Replies to enquiries, sent from the admin dashboard via the reply-lead

@@ -21,6 +21,11 @@ const esc = (value: unknown) =>
 
 const money = (n: number) => '$' + (Math.round(Number(n) * 100) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const qtyFmt = (n: number) => (Math.round(Number(n) * 100) / 100).toLocaleString('en-US', { maximumFractionDigits: 2 });
+// Glass is sold in sqm, aluminium profiles in metres, accessories in pieces.
+const qtyUnit = (n: number, kind?: string | null) =>
+  kind === 'accessory' ? qtyFmt(n) + (Number(n) === 1 ? ' pc' : ' pcs') : qtyFmt(n) + (kind === 'profile' ? ' m' : ' sqm');
+const priceUnit = (n: number, kind?: string | null) =>
+  money(n) + (kind === 'accessory' ? ' each' : kind === 'profile' ? ' / m' : ' / sqm');
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
@@ -74,7 +79,7 @@ Deno.serve(async (req) => {
     // The quote content always comes from the database, never from the request.
     const { data: quote, error: quoteError } = await admin
       .from('quotes')
-      .select('id, quote_no, customer_name, notes, valid_until, total_amount, status, created_at, quote_items(description, detail, qty, unit_price, total_amount)')
+      .select('id, quote_no, customer_name, notes, valid_until, total_amount, status, created_at, quote_items(description, detail, qty, unit_price, total_amount, inventory(kind))')
       .eq('id', quoteId)
       .single();
     if (quoteError || !quote) return json(404, { ok: false, error: 'Quote not found.' });
@@ -82,27 +87,27 @@ Deno.serve(async (req) => {
 
     const quoteNo = 'QUO-' + String(quote.quote_no).padStart(6, '0');
     const validText = new Date(quote.valid_until + 'T00:00:00').toLocaleDateString('en-GB', { dateStyle: 'long' });
-    const lines = (quote.quote_items ?? []) as Array<{ description: string; detail: string | null; qty: number; unit_price: number; total_amount: number }>;
+    const lines = (quote.quote_items ?? []) as Array<{ description: string; detail: string | null; qty: number; unit_price: number; total_amount: number; inventory: { kind: string | null } | null }>;
 
     const rowsHtml = lines.map((l) => `
       <tr>
         <td style="padding:8px;border-bottom:1px solid #e3ece7">${esc(l.description)}${l.detail ? `<br /><span style="color:#555;font-size:12px">${esc(l.detail)}</span>` : ''}</td>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyFmt(l.qty)} sqm</td>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.unit_price)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyUnit(l.qty, l.inventory?.kind)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${priceUnit(l.unit_price, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.total_amount)}</td>
       </tr>`).join('');
 
     const html = `
       <div style="font-family:Arial,sans-serif;font-size:15px;color:#1a1a1a;max-width:640px">
         <h2 style="margin:0 0 4px;color:#0e4d2b">Tacoa General Trading</h2>
-        <p style="margin:0 0 16px;color:#555">913 Industrial Road, Kwekwe, Midlands, Zimbabwe<br />+263 77 772 6221 &middot; ${esc(businessEmail)}</p>
+        <p style="margin:0 0 16px;color:#555">913 Industrial Road, Kwekwe, Midlands, Zimbabwe<br />+263 78 878 7922 &middot; ${esc(businessEmail)}</p>
         <p>${quote.customer_name ? 'Hi ' + esc(quote.customer_name) + ',' : 'Hello,'}</p>
         <p>Thank you for your enquiry. Here is your quotation${pdfBase64 ? ' (also attached as a PDF)' : ''}.</p>
         <p style="margin:16px 0 6px"><strong>Quote ${esc(quoteNo)}</strong><br />Valid until ${esc(validText)}</p>
         <table style="width:100%;border-collapse:collapse;font-size:14px">
           <thead><tr style="background:#eaf5ef;text-align:left">
             <th style="padding:8px">Item</th><th style="padding:8px;text-align:right">Qty</th>
-            <th style="padding:8px;text-align:right">Price / sqm</th><th style="padding:8px;text-align:right">Amount</th>
+            <th style="padding:8px;text-align:right">Price</th><th style="padding:8px;text-align:right">Amount</th>
           </tr></thead>
           <tbody>${rowsHtml}</tbody>
           <tfoot><tr>
@@ -118,7 +123,7 @@ Deno.serve(async (req) => {
       'Tacoa General Trading',
       `Quote ${quoteNo} - valid until ${validText}`,
       '',
-      ...lines.map((l) => `${l.description}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyFmt(l.qty)} sqm x ${money(l.unit_price)} = ${money(l.total_amount)}`),
+      ...lines.map((l) => `${l.description}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
       '',
       `Total: ${money(quote.total_amount)}`,
       quote.notes ? `\nNotes: ${quote.notes}` : ''

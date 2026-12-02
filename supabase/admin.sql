@@ -75,7 +75,7 @@ alter table public.inventory add constraint inventory_stock_nonneg check (stock_
 
 alter table public.accounting_entries drop constraint if exists accounting_entries_entry_type_check;
 alter table public.accounting_entries add constraint accounting_entries_entry_type_check
-  check (entry_type in ('sale', 'purchase', 'breakage', 'loss', 'manual_adjustment', 'expense', 'income'));
+  check (entry_type in ('sale', 'purchase', 'breakage', 'loss', 'manual_adjustment', 'expense', 'income', 'job_payment'));
 
 -- Cost per sqm at the time of a breakage/loss, so a void reverses the exact write-off.
 alter table public.stock_adjustments add column if not exists unit_cost numeric(12,2);
@@ -103,6 +103,95 @@ alter table public.receipts add column if not exists void_id uuid references pub
 alter table public.sales add column if not exists voided_at timestamptz;
 alter table public.stock_adjustments add column if not exists voided_at timestamptz;
 alter table public.stock_adjustments add column if not exists void_id uuid references public.voids(id);
+
+-- Product types. Glass is stocked in sqm, aluminium profiles in metres (sold as
+-- full lengths of length_mm or cut to length), accessories in whole pieces.
+alter table public.inventory add column if not exists kind text not null default 'glass';
+alter table public.inventory drop constraint if exists inventory_kind_check;
+alter table public.inventory add constraint inventory_kind_check check (kind in ('glass', 'profile', 'accessory'));
+alter table public.inventory add column if not exists length_mm integer check (length_mm > 0);
+alter table public.inventory add column if not exists colour text;
+
+alter table public.voids drop constraint if exists voids_entity_type_check;
+alter table public.voids add constraint voids_entity_type_check
+  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment'));
+
+-- ---------------------------------------------------------------------------
+-- Fabrication jobs (custom windows, doors...). job_lines are what the customer
+-- is quoted; job_materials is the internal list of stock used, taken out of
+-- stock when production starts. Written only by the job functions below.
+-- ---------------------------------------------------------------------------
+create table if not exists public.jobs (
+  id uuid primary key default gen_random_uuid(),
+  job_no bigint generated always as identity unique,
+  lead_id uuid references public.leads(id) on delete set null,
+  title text not null,
+  customer_name text,
+  customer_phone text,
+  customer_email text,
+  site_address text,
+  notes text,
+  status text not null default 'quote'
+    check (status in ('quote', 'accepted', 'in_production', 'ready', 'completed', 'cancelled')),
+  valid_until date,
+  total_amount numeric(12,2) not null default 0,
+  labour_cost numeric(12,2) not null default 0 check (labour_cost >= 0),
+  cancel_reason text,
+  created_by text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  accepted_at timestamptz,
+  production_at timestamptz,
+  ready_at timestamptz,
+  completed_at timestamptz,
+  cancelled_at timestamptz
+);
+
+create table if not exists public.job_lines (
+  id uuid primary key default gen_random_uuid(),
+  job_id uuid not null references public.jobs(id) on delete cascade,
+  position integer not null default 0,
+  line_type text not null default 'item' check (line_type in ('item', 'installation', 'other')),
+  description text not null,
+  width_mm integer check (width_mm > 0),
+  height_mm integer check (height_mm > 0),
+  colour text,
+  qty numeric(12,2) not null check (qty > 0),
+  unit_price numeric(12,2) not null check (unit_price >= 0),
+  total_amount numeric(12,2) not null
+);
+
+create table if not exists public.job_materials (
+  id uuid primary key default gen_random_uuid(),
+  job_id uuid not null references public.jobs(id) on delete cascade,
+  product_id uuid not null references public.inventory(id),
+  qty numeric(12,2) not null check (qty > 0),
+  detail text,
+  unit_cost numeric(12,2) not null default 0,
+  issued_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.job_payments (
+  id uuid primary key default gen_random_uuid(),
+  job_id uuid not null references public.jobs(id),
+  amount numeric(12,2) not null check (amount > 0),
+  method text,
+  note text,
+  received_by text,
+  created_at timestamptz not null default now(),
+  voided_at timestamptz,
+  void_id uuid references public.voids(id)
+);
+
+create index if not exists idx_jobs_created_at on public.jobs(created_at desc);
+create index if not exists idx_job_lines_job on public.job_lines(job_id, position);
+create index if not exists idx_job_materials_job on public.job_materials(job_id);
+create index if not exists idx_job_payments_job on public.job_payments(job_id, created_at);
+alter table public.jobs enable row level security;
+alter table public.job_lines enable row level security;
+alter table public.job_materials enable row level security;
+alter table public.job_payments enable row level security;
 
 -- ---------------------------------------------------------------------------
 -- Row level security: replace the old "any authenticated user" policies.
@@ -163,6 +252,15 @@ create policy "Admins insert accounting" on public.accounting_entries for insert
 drop policy if exists "Admins read voids" on public.voids;
 create policy "Admins read voids" on public.voids for select to authenticated using (public.is_admin());
 
+drop policy if exists "Admins read jobs" on public.jobs;
+create policy "Admins read jobs" on public.jobs for select to authenticated using (public.is_admin());
+drop policy if exists "Admins read job lines" on public.job_lines;
+create policy "Admins read job lines" on public.job_lines for select to authenticated using (public.is_admin());
+drop policy if exists "Admins read job materials" on public.job_materials;
+create policy "Admins read job materials" on public.job_materials for select to authenticated using (public.is_admin());
+drop policy if exists "Admins read job payments" on public.job_payments;
+create policy "Admins read job payments" on public.job_payments for select to authenticated using (public.is_admin());
+
 -- ---------------------------------------------------------------------------
 -- Atomic operations. Each runs in one transaction and locks the product row,
 -- so stock and the books can never get out of step.
@@ -198,6 +296,7 @@ begin
 
   select * into v_inv from public.inventory where id = p_product_id for update;
   if not found then raise exception 'Product not found'; end if;
+  if v_inv.kind = 'accessory' and p_qty <> trunc(p_qty) then raise exception 'Accessories are sold in whole pieces'; end if;
   if v_inv.stock_on_hand < p_qty then
     raise exception 'Insufficient stock: % on hand, % requested', v_inv.stock_on_hand, p_qty;
   end if;
@@ -288,6 +387,7 @@ begin
 
   select * into v_inv from public.inventory where id = p_product_id for update;
   if not found then raise exception 'Product not found'; end if;
+  if v_inv.kind = 'accessory' and p_qty <> trunc(p_qty) then raise exception 'Accessories are counted in whole pieces'; end if;
 
   -- weighted average cost across existing stock and the new batch
   v_new_cost := round((v_inv.stock_on_hand * v_inv.unit_cost + p_qty * p_unit_cost) / (v_inv.stock_on_hand + p_qty), 2);
@@ -338,6 +438,7 @@ begin
 
   select * into v_inv from public.inventory where id = p_product_id for update;
   if not found then raise exception 'Product not found'; end if;
+  if v_inv.kind = 'accessory' and p_qty <> trunc(p_qty) then raise exception 'Accessories are counted in whole pieces'; end if;
 
   v_delta := case when p_type in ('breakage', 'loss') then -p_qty else p_qty end;
   if v_inv.stock_on_hand + v_delta < 0 then
@@ -558,11 +659,330 @@ end;
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Fabrication jobs
+-- Quote -> accepted -> in_production -> ready -> completed (or cancelled).
+-- Lines and materials can be edited until production starts. Starting
+-- production takes every listed material out of stock at its current cost.
+-- Payments (deposits, balances) go to the ledger as job_payment entries.
+-- ---------------------------------------------------------------------------
+create or replace function public.unit_label(p_kind text)
+returns text
+language sql
+immutable
+as $$
+  select case p_kind when 'profile' then 'm' when 'accessory' then 'pcs' else 'sqm' end;
+$$;
+
+create or replace function public.save_job(
+  p_job_id uuid,
+  p_title text,
+  p_customer text,
+  p_phone text,
+  p_email text,
+  p_site text,
+  p_notes text,
+  p_valid_days integer,
+  p_labour_cost numeric,
+  p_lines jsonb,
+  p_materials jsonb,
+  p_lead_id uuid default null
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_job public.jobs%rowtype;
+  v_item jsonb;
+  v_inv public.inventory%rowtype;
+  v_type text;
+  v_desc text;
+  v_qty numeric;
+  v_price numeric;
+  v_w integer;
+  v_h integer;
+  v_pos integer := 0;
+  v_total numeric(12,2) := 0;
+  v_paid numeric(12,2);
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if nullif(trim(p_title), '') is null then raise exception 'Give the job a title, e.g. "Kitchen windows"'; end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0 then
+    raise exception 'Add at least one item to the job';
+  end if;
+  if jsonb_array_length(p_lines) > 100 then raise exception 'Too many items on one job'; end if;
+  p_materials := coalesce(p_materials, '[]'::jsonb);
+  if jsonb_typeof(p_materials) <> 'array' then raise exception 'Invalid materials list'; end if;
+  if jsonb_array_length(p_materials) > 200 then raise exception 'Too many materials on one job'; end if;
+  if p_valid_days is null or p_valid_days < 1 or p_valid_days > 365 then
+    raise exception 'Validity must be between 1 and 365 days';
+  end if;
+  p_labour_cost := round(coalesce(p_labour_cost, 0), 2);
+  if p_labour_cost < 0 then raise exception 'Labour cost cannot be negative'; end if;
+
+  if p_job_id is null then
+    insert into public.jobs (lead_id, title, customer_name, customer_phone, customer_email, site_address, notes,
+                             valid_until, labour_cost, created_by)
+    values (p_lead_id, left(trim(p_title), 200), nullif(trim(p_customer), ''), nullif(trim(p_phone), ''),
+            nullif(lower(trim(p_email)), ''), nullif(trim(p_site), ''), nullif(trim(p_notes), ''),
+            current_date + p_valid_days, p_labour_cost, auth.jwt() ->> 'email')
+    returning * into v_job;
+  else
+    select * into v_job from public.jobs where id = p_job_id for update;
+    if not found then raise exception 'Job not found'; end if;
+    if v_job.status not in ('quote', 'accepted') then
+      raise exception 'This job is already %, so it can no longer be edited. Add extra materials from the job instead.',
+        replace(v_job.status, '_', ' ');
+    end if;
+    update public.jobs
+       set title = left(trim(p_title), 200),
+           customer_name = nullif(trim(p_customer), ''),
+           customer_phone = nullif(trim(p_phone), ''),
+           customer_email = nullif(lower(trim(p_email)), ''),
+           site_address = nullif(trim(p_site), ''),
+           notes = nullif(trim(p_notes), ''),
+           labour_cost = p_labour_cost,
+           valid_until = case when v_job.status = 'quote' then current_date + p_valid_days else v_job.valid_until end,
+           updated_at = now()
+     where id = v_job.id;
+    -- nothing has left stock yet (status is quote/accepted), so the lists can be rebuilt
+    delete from public.job_lines where job_id = v_job.id;
+    delete from public.job_materials where job_id = v_job.id;
+  end if;
+
+  for v_item in select * from jsonb_array_elements(p_lines) loop
+    v_type := coalesce(nullif(v_item ->> 'line_type', ''), 'item');
+    if v_type not in ('item', 'installation', 'other') then raise exception 'Invalid line type'; end if;
+    v_desc := nullif(left(trim(v_item ->> 'description'), 200), '');
+    if v_desc is null then raise exception 'Every item needs a description'; end if;
+    v_qty := round((v_item ->> 'qty')::numeric, 2);
+    v_price := round((v_item ->> 'unit_price')::numeric, 2);
+    if v_qty is null or v_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
+    if v_price is null or v_price < 0 then raise exception 'Price cannot be negative'; end if;
+    v_w := nullif(v_item ->> 'width_mm', '')::integer;
+    v_h := nullif(v_item ->> 'height_mm', '')::integer;
+    if (v_w is not null and v_w <= 0) or (v_h is not null and v_h <= 0) then raise exception 'Sizes must be greater than zero'; end if;
+    v_pos := v_pos + 1;
+    insert into public.job_lines (job_id, position, line_type, description, width_mm, height_mm, colour, qty, unit_price, total_amount)
+    values (v_job.id, v_pos, v_type, v_desc, v_w, v_h, nullif(left(trim(v_item ->> 'colour'), 60), ''),
+            v_qty, v_price, round(v_qty * v_price, 2));
+    v_total := v_total + round(v_qty * v_price, 2);
+  end loop;
+
+  for v_item in select * from jsonb_array_elements(p_materials) loop
+    v_qty := round((v_item ->> 'qty')::numeric, 2);
+    if v_qty is null or v_qty <= 0 then raise exception 'Material quantity must be greater than zero'; end if;
+    select * into v_inv from public.inventory where id = (v_item ->> 'product_id')::uuid;
+    if not found then raise exception 'Product not found'; end if;
+    if v_inv.kind = 'accessory' and v_qty <> trunc(v_qty) then raise exception 'Accessories are counted in whole pieces'; end if;
+    insert into public.job_materials (job_id, product_id, qty, detail, unit_cost)
+    values (v_job.id, v_inv.id, v_qty, nullif(left(trim(v_item ->> 'detail'), 200), ''), v_inv.unit_cost);
+  end loop;
+
+  select coalesce(sum(amount), 0) into v_paid from public.job_payments where job_id = v_job.id and voided_at is null;
+  if v_total < v_paid then
+    raise exception 'The new total (%) is less than the % the customer has already paid', v_total, v_paid;
+  end if;
+
+  update public.jobs set total_amount = v_total where id = v_job.id;
+
+  if p_lead_id is not null then
+    update public.leads set status = 'contacted' where id = p_lead_id and status = 'new';
+  end if;
+
+  return v_job.id;
+end;
+$$;
+
+-- Internal: takes one job material out of stock at the current cost. Not callable by users.
+create or replace function public.issue_job_material(p_material_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_m public.job_materials%rowtype;
+  v_inv public.inventory%rowtype;
+begin
+  select * into v_m from public.job_materials where id = p_material_id for update;
+  if not found or v_m.issued_at is not null then return; end if;
+  select * into v_inv from public.inventory where id = v_m.product_id for update;
+  if not found then raise exception 'Product not found'; end if;
+  if v_inv.stock_on_hand < v_m.qty then
+    raise exception 'Not enough % in stock: % % on hand, this job needs % %',
+      v_inv.product_name, v_inv.stock_on_hand, public.unit_label(v_inv.kind), v_m.qty, public.unit_label(v_inv.kind);
+  end if;
+  update public.inventory set stock_on_hand = stock_on_hand - v_m.qty, updated_at = now() where id = v_inv.id;
+  update public.job_materials set issued_at = now(), unit_cost = v_inv.unit_cost where id = v_m.id;
+end;
+$$;
+
+create or replace function public.set_job_status(p_job_id uuid, p_status text, p_reason text default null)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_job public.jobs%rowtype;
+  v_mid uuid;
+  v_ok boolean;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  select * into v_job from public.jobs where id = p_job_id for update;
+  if not found then raise exception 'Job not found'; end if;
+
+  v_ok := case v_job.status
+    when 'quote' then p_status in ('accepted', 'cancelled')
+    when 'accepted' then p_status in ('in_production', 'cancelled')
+    when 'in_production' then p_status in ('ready', 'cancelled')
+    when 'ready' then p_status in ('completed', 'cancelled')
+    else false end;
+  if not v_ok then
+    raise exception 'A job that is % cannot be moved to %', replace(v_job.status, '_', ' '), replace(coalesce(p_status, '?'), '_', ' ');
+  end if;
+  if p_status = 'cancelled' and char_length(coalesce(trim(p_reason), '')) < 5 then
+    raise exception 'Please give a reason for cancelling (at least 5 characters)';
+  end if;
+
+  if p_status = 'in_production' then
+    for v_mid in select id from public.job_materials where job_id = v_job.id and issued_at is null order by created_at loop
+      perform public.issue_job_material(v_mid);
+    end loop;
+  end if;
+
+  update public.jobs
+     set status = p_status,
+         updated_at = now(),
+         accepted_at = case when p_status = 'accepted' then now() else accepted_at end,
+         production_at = case when p_status = 'in_production' then now() else production_at end,
+         ready_at = case when p_status = 'ready' then now() else ready_at end,
+         completed_at = case when p_status = 'completed' then now() else completed_at end,
+         cancelled_at = case when p_status = 'cancelled' then now() else cancelled_at end,
+         cancel_reason = case when p_status = 'cancelled' then left(trim(p_reason), 500) else cancel_reason end
+   where id = v_job.id;
+end;
+$$;
+
+-- Extra material needed once production has started; it leaves stock straight away.
+create or replace function public.add_job_material(p_job_id uuid, p_product_id uuid, p_qty numeric, p_detail text default null)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_job public.jobs%rowtype;
+  v_inv public.inventory%rowtype;
+  v_id uuid;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  select * into v_job from public.jobs where id = p_job_id for update;
+  if not found then raise exception 'Job not found'; end if;
+  if v_job.status not in ('in_production', 'ready') then
+    raise exception 'Extra materials can only be added while the job is in production or ready. Edit the job instead.';
+  end if;
+  p_qty := round(p_qty, 2);
+  if p_qty is null or p_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
+  select * into v_inv from public.inventory where id = p_product_id;
+  if not found then raise exception 'Product not found'; end if;
+  if v_inv.kind = 'accessory' and p_qty <> trunc(p_qty) then raise exception 'Accessories are counted in whole pieces'; end if;
+
+  insert into public.job_materials (job_id, product_id, qty, detail, unit_cost)
+  values (v_job.id, v_inv.id, p_qty, nullif(left(trim(p_detail), 200), ''), v_inv.unit_cost)
+  returning id into v_id;
+  perform public.issue_job_material(v_id);
+  update public.jobs set updated_at = now() where id = v_job.id;
+  return v_id;
+end;
+$$;
+
+-- A payment on a quote also marks it accepted (the deposit confirms the order).
+create or replace function public.record_job_payment(p_job_id uuid, p_amount numeric, p_method text default null, p_note text default null)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_job public.jobs%rowtype;
+  v_paid numeric(12,2);
+  v_id uuid;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  select * into v_job from public.jobs where id = p_job_id for update;
+  if not found then raise exception 'Job not found'; end if;
+  if v_job.status = 'cancelled' then raise exception 'This job is cancelled'; end if;
+  p_amount := round(p_amount, 2);
+  if p_amount is null or p_amount <= 0 then raise exception 'Amount must be greater than zero'; end if;
+
+  select coalesce(sum(amount), 0) into v_paid from public.job_payments where job_id = v_job.id and voided_at is null;
+  if v_paid + p_amount > v_job.total_amount then
+    raise exception 'That is more than the balance of %', v_job.total_amount - v_paid;
+  end if;
+
+  if v_job.status = 'quote' then
+    update public.jobs set status = 'accepted', accepted_at = now(), updated_at = now() where id = v_job.id;
+  end if;
+
+  insert into public.job_payments (job_id, amount, method, note, received_by)
+  values (v_job.id, p_amount, nullif(left(trim(p_method), 40), ''), nullif(left(trim(p_note), 200), ''), auth.jwt() ->> 'email')
+  returning id into v_id;
+
+  insert into public.accounting_entries (entry_type, amount, description)
+  values ('job_payment', p_amount,
+          format('Job JOB-%s payment%s: %s', lpad(v_job.job_no::text, 6, '0'),
+                 case when nullif(trim(p_method), '') is null then '' else ' (' || trim(p_method) || ')' end,
+                 coalesce(v_job.customer_name, v_job.title)));
+  return v_id;
+end;
+$$;
+
+create or replace function public.void_job_payment(p_payment_id uuid, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_p public.job_payments%rowtype;
+  v_job public.jobs%rowtype;
+  v_void public.voids%rowtype;
+  v_reason text := trim(p_reason);
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_p from public.job_payments where id = p_payment_id for update;
+  if not found then raise exception 'Payment not found'; end if;
+  if v_p.voided_at is not null then raise exception 'This payment is already voided'; end if;
+  select * into v_job from public.jobs where id = v_p.job_id for update;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('job_payment', v_p.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'),
+          to_jsonb(v_p) || jsonb_build_object('job_no', v_job.job_no, 'title', v_job.title, 'customer_name', v_job.customer_name))
+  returning * into v_void;
+
+  update public.job_payments set voided_at = v_void.voided_at, void_id = v_void.id where id = v_p.id;
+
+  insert into public.accounting_entries (entry_type, amount, description)
+  values ('job_payment', -v_p.amount,
+          format('VOID job JOB-%s payment. Reason: %s', lpad(v_job.job_no::text, 6, '0'), v_reason));
+  return v_void.id;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Profit and loss for a period (p_to is exclusive; null = open ended)
 -- A voided sale or purchase counts in the period it happened and is taken
 -- back out in the period it was voided, matching the ledger reversal.
+-- Fabrication is counted as cash comes in (job payments) and as materials
+-- leave stock for a job (at their cost when issued).
 -- ---------------------------------------------------------------------------
-create or replace function public.accounting_report(
+drop function if exists public.accounting_report(timestamptz, timestamptz);
+create function public.accounting_report(
   p_from timestamptz default null,
   p_to timestamptz default null
 )
@@ -574,7 +994,9 @@ returns table (
   income_total numeric,
   purchases_total numeric,
   gross_profit numeric,
-  net_profit numeric
+  net_profit numeric,
+  job_revenue_total numeric,
+  job_materials_total numeric
 )
 language sql
 stable
@@ -602,11 +1024,23 @@ as $$
       coalesce(sum(total_cost) filter (where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)), 0)
         - coalesce(sum(total_cost) filter (where voided_at is not null and (p_from is null or voided_at >= p_from) and (p_to is null or voided_at < p_to)), 0) as t
     from public.purchases
+  ),
+  jp as (
+    select
+      coalesce(sum(amount) filter (where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)), 0)
+        - coalesce(sum(amount) filter (where voided_at is not null and (p_from is null or voided_at >= p_from) and (p_to is null or voided_at < p_to)), 0) as r
+    from public.job_payments
+  ),
+  jm as (
+    select coalesce(sum(round(qty * unit_cost, 2)), 0) as c
+    from public.job_materials
+    where issued_at is not null and (p_from is null or issued_at >= p_from) and (p_to is null or issued_at < p_to)
   )
   select s.r, s.c, a.w, a.e, a.i, p.t,
-         s.r - s.c - a.w,
-         s.r - s.c - a.w - a.e + a.i
-  from s, a, p;
+         s.r - s.c - a.w + jp.r - jm.c,
+         s.r - s.c - a.w + jp.r - jm.c - a.e + a.i,
+         jp.r, jm.c
+  from s, a, p, jp, jm;
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -621,6 +1055,13 @@ revoke all on function public.accounting_report(timestamptz, timestamptz) from p
 revoke all on function public.void_purchase(uuid, text) from public, anon;
 revoke all on function public.void_receipt(uuid, text) from public, anon;
 revoke all on function public.void_adjustment(uuid, text) from public, anon;
+revoke all on function public.save_job(uuid, text, text, text, text, text, text, integer, numeric, jsonb, jsonb, uuid) from public, anon;
+revoke all on function public.set_job_status(uuid, text, text) from public, anon;
+revoke all on function public.add_job_material(uuid, uuid, numeric, text) from public, anon;
+revoke all on function public.record_job_payment(uuid, numeric, text, text) from public, anon;
+revoke all on function public.void_job_payment(uuid, text) from public, anon;
+-- internal helper: only the job functions (running as owner) may call it
+revoke all on function public.issue_job_material(uuid) from public, anon, authenticated;
 
 grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid, text) to authenticated;
 grant execute on function public.record_sale_receipt(jsonb, text, text, text) to authenticated;
@@ -631,6 +1072,11 @@ grant execute on function public.accounting_report(timestamptz, timestamptz) to 
 grant execute on function public.void_purchase(uuid, text) to authenticated;
 grant execute on function public.void_receipt(uuid, text) to authenticated;
 grant execute on function public.void_adjustment(uuid, text) to authenticated;
+grant execute on function public.save_job(uuid, text, text, text, text, text, text, integer, numeric, jsonb, jsonb, uuid) to authenticated;
+grant execute on function public.set_job_status(uuid, text, text) to authenticated;
+grant execute on function public.add_job_material(uuid, uuid, numeric, text) to authenticated;
+grant execute on function public.record_job_payment(uuid, numeric, text, text) to authenticated;
+grant execute on function public.void_job_payment(uuid, text) to authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Replies to enquiries, sent from the admin dashboard via the reply-lead
@@ -755,6 +1201,7 @@ begin
     v_price := round((v_item ->> 'unit_price')::numeric, 2);
     select * into v_inv from public.inventory where id = (v_item ->> 'product_id')::uuid;
     if not found then raise exception 'Product not found'; end if;
+    if v_inv.kind = 'accessory' and v_qty <> trunc(v_qty) then raise exception 'Accessories are sold in whole pieces'; end if;
 
     insert into public.quote_items (quote_id, product_id, description, qty, unit_price, total_amount, detail)
     values (v_quote.id, v_inv.id, v_inv.product_name, v_qty, v_price, round(v_qty * v_price, 2),

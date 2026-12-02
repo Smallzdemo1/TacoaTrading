@@ -67,18 +67,23 @@ Quotes (Quotes tab, or "Create quote" on an enquiry) are emailed with `send-quot
 supabase functions deploy send-quote
 ```
 
-Mistakes are fixed with **Void**, never by deleting. Purchases, sales receipts and stock adjustments can be voided from their tab, however old they are. A reason is required. The void reverses the stock and money effect with an opposite ledger entry dated today. The original stays visible, crossed out, and the reason, who voided it and a snapshot are kept in the `voids` table (Accounting tab > Voids log). A purchase can't be voided once part of that stock has been sold. After changing `admin.sql`, re-run it and redeploy `send-receipt` so voided receipts can't be emailed.
+Mistakes are fixed with **Void**, never by deleting. Purchases, sales receipts, stock adjustments and job payments can be voided from their tab, however old they are. A reason is required. The void reverses the stock and money effect with an opposite ledger entry dated today. The original stays visible, crossed out, and the reason, who voided it and a snapshot are kept in the `voids` table (Accounting tab > Voids log). A purchase can't be voided once part of that stock has been sold. After changing `admin.sql`, re-run it and redeploy `send-receipt` and `send-quote`.
+
+**Product types.** Each inventory product is Glass (stocked in sqm, sold as whole sheets or cut to size), Aluminium profile (stocked in metres, sold as full lengths of the product's length or cut to length; purchases are entered in lengths at a cost per length) or Accessory (whole pieces only). Colour/finish is stored per product, so each colour is its own product.
+
+**Fabrication (custom windows and doors).** The Fabrication tab manages jobs: Quote → Accepted → In production → Ready → Completed, or Cancelled with a reason. A job has priced lines for the customer (items with sizes and colour, installation, extras) and an internal list of materials plus a labour cost, which give the estimated profit. Materials leave stock only when production starts; extra material can be added later and leaves stock straight away. Deposits and part payments are recorded against the job (a payment on a quote also accepts it) and appear in the ledger as `job_payment`. Profit and loss counts fabrication as payments come in and as materials leave stock. Quotes, order confirmations and payment receipts are PDFs that can be downloaded or sent on WhatsApp. "Create job" on an enquiry pre-fills the customer.
 
 Open `admin.html` and sign in.
 
 ## 7) Useful tables for the business
 
 - `leads` — inbound quote requests
-- `inventory` — product stock levels
+- `inventory` — product stock levels (glass, aluminium profiles, accessories)
 - `purchases` — inventory purchased
 - `sales` — inventory sold
 - `stock_adjustments` — breakages, losses, returns
 - `accounting_entries` — ledger-style accounting tracking
-- `voids` — audit log of voided purchases, receipts and adjustments (reason, who, when, snapshot)
+- `voids` — audit log of voided purchases, receipts, adjustments and job payments (reason, who, when, snapshot)
+- `jobs`, `job_lines`, `job_materials`, `job_payments` — fabrication jobs, what the customer pays for, stock used, and payments received
 
 This gives you a real starting point for customer enquiries, stock control, and basic accounting without building a full custom ERP immediately.

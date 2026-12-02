@@ -25,6 +25,22 @@
   // Quantities are square metres, shown with up to 2 decimals.
   function qtyFmt(n) { return (Math.round((Number(n) || 0) * 100) / 100).toLocaleString('en-US', { maximumFractionDigits: 2 }); }
 
+  // Glass is stocked in sqm, aluminium profiles in metres, accessories in whole pieces.
+  var UNITS = { glass: 'sqm', profile: 'm', accessory: 'pcs' };
+  var KIND_LABELS = { glass: 'Glass', profile: 'Aluminium profile', accessory: 'Accessory' };
+  var KIND_GROUPS = { glass: 'Glass', profile: 'Aluminium profiles', accessory: 'Accessories' };
+  function unitOf(kind) { return UNITS[kind] || 'sqm'; }
+  function qtyUnit(n, kind) {
+    if (kind === 'accessory') return qtyFmt(n) + (Number(n) === 1 ? ' pc' : ' pcs');
+    return qtyFmt(n) + ' ' + unitOf(kind);
+  }
+  function priceUnit(n, kind) { return money(n) + (kind === 'accessory' ? ' each' : ' / ' + unitOf(kind)); }
+  // Colours are usually part of the name already; add it only when it isn't.
+  function productName(p) {
+    var c = String(p.colour || '').trim();
+    return c && String(p.product_name).toLowerCase().indexOf(c.toLowerCase()) === -1 ? p.product_name + ' (' + c + ')' : p.product_name;
+  }
+
   // Builds DOM nodes with text only (never innerHTML), so stored data cannot inject markup.
   function h(tag, props) {
     var node = document.createElement(tag);
@@ -91,9 +107,13 @@
   function productSelect(showStock) {
     var sel = h('select', { required: true },
       h('option', { value: '' }, 'Select a product…'),
-      products.map(function (p) {
-        return h('option', { value: p.id },
-          p.product_name + (showStock ? ' (' + qtyFmt(p.stock_on_hand) + ' sqm in stock)' : ''));
+      Object.keys(KIND_GROUPS).map(function (k) {
+        var list = products.filter(function (p) { return (p.kind || 'glass') === k; });
+        if (!list.length) return null;
+        return h('optgroup', { label: KIND_GROUPS[k] }, list.map(function (p) {
+          return h('option', { value: p.id },
+            productName(p) + (showStock ? ' (' + qtyUnit(p.stock_on_hand, p.kind) + ' in stock)' : ''));
+        }));
       }));
     return sel;
   }
@@ -102,96 +122,159 @@
     return products.filter(function (p) { return p.id === id; })[0];
   }
 
-  // The "add a line" row shared by Sales and Quotes. Glass is sold two ways, each with its own
-  // price per sqm: whole sheets (selling price) or cut to size (cut price). Stock is always sqm.
-  // onAdd({ product_id, name, qty, price, detail }); stockLeft(p) returns sqm still sellable, or null for no check.
-  function itemEntry(onAdd, stockLeft) {
+  // The "add a line" row shared by Sales, Quotes and fabrication jobs.
+  // Glass (sqm): whole sheets at the selling price or cut to size at the cut price.
+  // Aluminium profiles (m): full lengths at the selling price or cut to length at the cut price.
+  // Accessories: whole pieces at the selling price.
+  // onAdd({ product_id, name, qty, price, detail, kind }); stockLeft(p) returns what is still sellable, or null for no check.
+  // opts.noPrice: for job materials, which are costed rather than priced.
+  function itemEntry(onAdd, stockLeft, opts) {
+    var withPrice = !(opts && opts.noPrice);
     var product = productSelect(true);
     product.required = false; // part of the add-item row, not of the final submit
-    var mode = h('select', {},
-      h('option', { value: 'sheet' }, 'Whole sheets'), h('option', { value: 'cut' }, 'Cut to size'));
-    var sheets = h('input', { type: 'number', min: '1', step: '1', value: '1' });
+    var mode = h('select', {});
+    var count = h('input', { type: 'number', min: '1', step: '1', value: '1' });
     var width = h('input', { type: 'number', min: '1', step: '1', placeholder: 'e.g. 890' });
     var height = h('input', { type: 'number', min: '1', step: '1', placeholder: 'e.g. 500' });
     var pieces = h('input', { type: 'number', min: '1', step: '1', value: '1' });
     var price = h('input', { type: 'number', min: '0', step: '0.01' });
     var info = h('p', { class: 'hint' }, '');
-    var fSheets = field('Number of sheets', sheets);
-    var cutFields = [field('Piece width (mm)', width), field('Piece height (mm)', height), field('Number of pieces', pieces)];
+    var fMode = field('Sold as', mode);
+    var fCount = field('Number of sheets', count);
+    var fWidth = field('Piece width (mm)', width);
+    var fHeight = field('Piece height (mm)', height);
+    var fPieces = field('Number of pieces', pieces);
+    var fPrice = field('Price per sqm ($)', price);
 
     function round2(n) { return Math.round(n * 100) / 100; }
     function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+    function setLabel(f, text) { f.firstChild.textContent = text; }
+    function kind() { var p = productById(product.value); return p ? (p.kind || 'glass') : 'glass'; }
 
-    // Works out sqm and the receipt wording for the current inputs; { error } when they are not usable.
+    function setModes() {
+      var k = kind();
+      var prev = mode.value;
+      var list = k === 'profile' ? [['full', 'Full lengths'], ['cut', 'Cut to length']]
+        : k === 'accessory' ? [['each', 'Pieces']]
+        : [['sheet', 'Whole sheets'], ['cut', 'Cut to size']];
+      mode.replaceChildren.apply(mode, list.map(function (o) { return h('option', { value: o[0] }, o[1]); }));
+      if (list.some(function (o) { return o[0] === prev; })) mode.value = prev;
+    }
+
+    function layout() {
+      var k = kind();
+      var cut = mode.value === 'cut';
+      fMode.style.display = k === 'accessory' ? 'none' : '';
+      fCount.style.display = cut ? 'none' : '';
+      setLabel(fCount, k === 'profile' ? 'Number of lengths' : k === 'accessory' ? 'Number of pieces' : 'Number of sheets');
+      fWidth.style.display = cut ? '' : 'none';
+      setLabel(fWidth, k === 'profile' ? 'Cut length (mm)' : 'Piece width (mm)');
+      fHeight.style.display = cut && k === 'glass' ? '' : 'none';
+      fPieces.style.display = cut ? '' : 'none';
+      fPrice.style.display = withPrice ? '' : 'none';
+      setLabel(fPrice, k === 'accessory' ? 'Price each ($)' : 'Price per ' + unitOf(k) + ' ($)');
+    }
+
+    // Works out the quantity in stock units and the wording for the current inputs; { error } when they are not usable.
     function calc() {
       var p = productById(product.value);
       if (!p) return { error: 'Choose a product.' };
-      var sw = Number(p.sheet_width_mm), sh = Number(p.sheet_height_mm);
-      var n, qty, detail;
-      if (mode.value === 'sheet') {
-        n = parseInt(sheets.value, 10);
-        if (!(n >= 1)) return { error: 'Enter the number of sheets.' };
-        qty = round2(n * sw * sh / 1e6);
-        detail = plural(n, 'whole sheet', 'whole sheets') + ' (' + sw + ' x ' + sh + ' mm)';
-      } else {
-        var w = parseInt(width.value, 10), l = parseInt(height.value, 10);
-        n = parseInt(pieces.value, 10);
-        if (!(w >= 1 && l >= 1 && n >= 1)) return { error: 'Enter the piece size and how many pieces.' };
-        if (Math.min(w, l) > Math.min(sw, sh) || Math.max(w, l) > Math.max(sw, sh)) {
-          return { error: 'That piece is bigger than a ' + sw + ' x ' + sh + ' mm sheet.' };
+      var k = p.kind || 'glass';
+      var n, qty, detail = null;
+      if (k === 'accessory') {
+        n = parseInt(count.value, 10);
+        if (!(n >= 1)) return { error: 'Enter the number of pieces.' };
+        qty = n;
+      } else if (k === 'profile') {
+        var len = Number(p.length_mm) || 0;
+        if (mode.value === 'cut') {
+          var c = parseInt(width.value, 10);
+          n = parseInt(pieces.value, 10);
+          if (!(c >= 1 && n >= 1)) return { error: 'Enter the cut length and how many pieces.' };
+          if (len && c > len) return { error: 'That piece is longer than a ' + len + ' mm length.' };
+          qty = round2(n * c / 1000);
+          detail = plural(n, 'cut piece', 'cut pieces') + ' of ' + c + ' mm';
+        } else {
+          if (!len) return { error: 'Set the full length of this profile under Inventory first.' };
+          n = parseInt(count.value, 10);
+          if (!(n >= 1)) return { error: 'Enter the number of lengths.' };
+          qty = round2(n * len / 1000);
+          detail = plural(n, 'full length', 'full lengths') + ' (' + len + ' mm)';
         }
-        qty = round2(n * w * l / 1e6);
-        detail = plural(n, 'cut piece', 'cut pieces') + ' of ' + w + ' x ' + l + ' mm';
+      } else {
+        var sw = Number(p.sheet_width_mm), sh = Number(p.sheet_height_mm);
+        if (mode.value === 'cut') {
+          var w = parseInt(width.value, 10), l = parseInt(height.value, 10);
+          n = parseInt(pieces.value, 10);
+          if (!(w >= 1 && l >= 1 && n >= 1)) return { error: 'Enter the piece size and how many pieces.' };
+          if (Math.min(w, l) > Math.min(sw, sh) || Math.max(w, l) > Math.max(sw, sh)) {
+            return { error: 'That piece is bigger than a ' + sw + ' x ' + sh + ' mm sheet.' };
+          }
+          qty = round2(n * w * l / 1e6);
+          detail = plural(n, 'cut piece', 'cut pieces') + ' of ' + w + ' x ' + l + ' mm';
+        } else {
+          n = parseInt(count.value, 10);
+          if (!(n >= 1)) return { error: 'Enter the number of sheets.' };
+          qty = round2(n * sw * sh / 1e6);
+          detail = plural(n, 'whole sheet', 'whole sheets') + ' (' + sw + ' x ' + sh + ' mm)';
+        }
       }
       if (!(qty > 0)) return { error: 'That quantity is too small.' };
-      return { p: p, qty: qty, detail: detail };
+      return { p: p, kind: k, qty: qty, detail: detail };
     }
 
     function defaultPrice() {
       var p = productById(product.value);
-      var v = p ? Number(mode.value === 'sheet' ? p.selling_price : p.cut_price) : 0;
+      var v = 0;
+      if (p) {
+        v = Number(mode.value === 'cut' ? p.cut_price : p.selling_price);
+        if (!(v > 0) && mode.value === 'cut') v = Number(p.selling_price);
+      }
       price.value = v > 0 ? v : '';
     }
 
     function refresh() {
-      var isSheet = mode.value === 'sheet';
-      fSheets.style.display = isSheet ? '' : 'none';
-      cutFields.forEach(function (f) { f.style.display = isSheet ? 'none' : ''; });
+      layout();
       var c = calc();
       var pr = parseFloat(price.value);
-      info.textContent = c.error ? '' : '= ' + qtyFmt(c.qty) + ' sqm' +
-        (pr >= 0 ? ' \u00b7 ' + money(Math.round(c.qty * pr * 100) / 100) : '');
+      if (c.error) { info.textContent = ''; return; }
+      info.textContent = '= ' + qtyUnit(c.qty, c.kind) +
+        (withPrice
+          ? (pr >= 0 ? ' \u00b7 ' + money(round2(c.qty * pr)) : '')
+          : ' \u00b7 cost about ' + money(round2(c.qty * Number(c.p.unit_cost))));
     }
 
     function add() {
       var c = calc();
       if (c.error) { toast(c.error, 'error'); return; }
       var pr = parseFloat(price.value);
-      if (!(pr >= 0)) { toast('Enter the price per sqm.', 'error'); return; }
+      if (withPrice && !(pr >= 0)) { toast(c.kind === 'accessory' ? 'Enter the price each.' : 'Enter the price per ' + unitOf(c.kind) + '.', 'error'); return; }
       var left = stockLeft ? stockLeft(c.p) : null;
       if (left !== null && c.qty > left + 1e-9) {
-        toast('Only ' + qtyFmt(Math.max(left, 0)) + ' sqm of ' + c.p.product_name + ' left to sell.', 'error');
+        toast('Only ' + qtyUnit(Math.max(left, 0), c.kind) + ' of ' + productName(c.p) + ' left to sell.', 'error');
         return;
       }
-      onAdd({ product_id: c.p.id, name: c.p.product_name, qty: c.qty, price: pr, detail: c.detail });
-      product.value = ''; sheets.value = '1'; width.value = ''; height.value = ''; pieces.value = '1'; price.value = '';
+      onAdd({ product_id: c.p.id, name: productName(c.p), qty: c.qty, price: withPrice ? pr : null, detail: c.detail,
+        kind: c.kind, unit_cost: Number(c.p.unit_cost) });
+      product.value = ''; count.value = '1'; width.value = ''; height.value = ''; pieces.value = '1'; price.value = '';
+      setModes();
       refresh();
       product.focus();
     }
 
-    product.addEventListener('change', function () { defaultPrice(); refresh(); });
+    product.addEventListener('change', function () { setModes(); defaultPrice(); refresh(); });
     mode.addEventListener('change', function () { defaultPrice(); refresh(); });
-    [sheets, width, height, pieces, price].forEach(function (el) {
+    [count, width, height, pieces, price].forEach(function (el) {
       el.addEventListener('input', refresh);
       el.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); add(); } });
     });
 
     var el = h('div', {},
       h('div', { class: 'form-grid' },
-        field('Product', product), field('Sold as', mode), fSheets, cutFields,
-        field('Price per sqm ($)', price),
-        h('div', {}, h('button', { type: 'button', class: 'btn btn-small', onclick: add }, 'Add item'))),
+        field('Product', product), fMode, fCount, fWidth, fHeight, fPieces, fPrice,
+        h('div', {}, h('button', { type: 'button', class: 'btn btn-small', onclick: add }, withPrice ? 'Add item' : 'Add material'))),
       info);
+    setModes();
     refresh();
     return el;
   }
@@ -237,13 +320,13 @@
     return !row.voided_at;
   }
 
-  // Opens a dialog that requires a reason, then calls the void function.
-  // opts: { title, details: [text], effect, rpc, params }
+  // Opens a dialog that requires a reason, then calls the void (or cancel) function.
+  // opts: { title, details: [text], effect, rpc, params, heading?, confirmLabel?, reasonLabel?, done? }
   function openVoidDialog(opts) {
     var reason = h('textarea', { required: true, minlength: 5, maxlength: 500, rows: 3,
-      placeholder: 'e.g. Wrong quantity entered, should have been 12 sqm' });
+      placeholder: opts.placeholder || 'e.g. Wrong quantity entered, should have been 12 sqm' });
     var error = h('p', { class: 'form-error', role: 'alert', hidden: true });
-    var confirmBtn = h('button', { type: 'submit', class: 'btn btn-danger' }, 'Void');
+    var confirmBtn = h('button', { type: 'submit', class: 'btn btn-danger' }, opts.confirmLabel || 'Void');
     var dlg = h('dialog', { class: 'void-dialog' });
 
     function close() { dlg.close(); }
@@ -257,7 +340,7 @@
       error.hidden = true;
       db.rpc(opts.rpc, Object.assign({ p_reason: text }, opts.params)).then(must).then(function () {
         close();
-        toast(opts.title + ' voided. The reason has been saved.', 'ok');
+        toast(opts.done || opts.title + ' voided. The reason has been saved.', 'ok');
         return showTab(current);
       }).catch(function (err) {
         error.textContent = (err && err.message) || 'Could not void this record.';
@@ -265,14 +348,14 @@
         confirmBtn.disabled = false;
       });
     } },
-      h('h3', {}, 'Void ' + opts.title.toLowerCase()),
+      h('h3', {}, opts.heading || 'Void ' + opts.title.toLowerCase()),
       h('ul', { class: 'void-details' }, opts.details.map(function (d) { return h('li', {}, d); })),
       h('p', { class: 'hint' }, opts.effect),
-      field('Reason for voiding (kept for audit)', reason),
+      field(opts.reasonLabel || 'Reason for voiding (kept for audit)', reason),
       error,
       h('div', { class: 'form-actions' },
         confirmBtn,
-        h('button', { type: 'button', class: 'btn btn-small', onclick: close }, 'Cancel'))));
+        h('button', { type: 'button', class: 'btn btn-small', onclick: close }, opts.closeLabel || 'Cancel'))));
 
     document.body.append(dlg);
     dlg.showModal();
@@ -324,7 +407,9 @@
   }
 
   // extra = [{ key, label, el }] for tab-specific filters (search, product, type...).
-  function historyFilters(tab, extra) {
+  // opts.voids === false hides the active/voided filter (for records that can't be voided).
+  function historyFilters(tab, extra, opts) {
+    var withVoids = !(opts && opts.voids === false);
     var s = hist(tab);
     var nowY = new Date().getFullYear();
     var from = h('input', { type: 'date', value: s.from });
@@ -364,7 +449,7 @@
     }
 
     return h('form', { class: 'range history-filter', onsubmit: function (e) { e.preventDefault(); apply(from.value, to.value); } },
-      field('From', from), field('To', to), field('Month', month), field('Year', year), field('Show', status),
+      field('From', from), field('To', to), field('Month', month), field('Year', year), withVoids ? field('Show', status) : null,
       extra.map(function (x) { return field(x.label, x.el); }),
       h('button', { type: 'submit', class: 'btn btn-primary' }, 'Apply'),
       h('div', { class: 'form-actions', style: 'margin:0' },
@@ -410,10 +495,12 @@
     return Promise.all([
       loadProducts(),
       db.rpc('accounting_report', { p_from: monthStart, p_to: null }),
-      db.from('leads').select('id', { count: 'exact', head: true }).eq('status', 'new')
+      db.from('leads').select('id', { count: 'exact', head: true }).eq('status', 'new'),
+      db.from('jobs').select('id', { count: 'exact', head: true }).in('status', ['accepted', 'in_production', 'ready'])
     ]).then(function (res) {
       var rep = must(res[1])[0];
       var newLeads = res[2].error ? 0 : res[2].count;
+      var openJobs = res[3].error ? 0 : res[3].count;
       var stockValue = 0;
       var retailValue = 0;
       products.forEach(function (p) {
@@ -426,16 +513,17 @@
       panel.replaceChildren(
         h('h2', {}, 'Overview'),
         h('div', { class: 'stats' },
-          stat('Sales this month', money(rep.revenue_total)),
+          stat('Sales this month', money(rep.revenue_total), 'Counter sales'),
+          stat('Fabrication received', money(rep.job_revenue_total), openJobs + (openJobs === 1 ? ' job' : ' jobs') + ' in progress'),
           stat('Net profit this month', money(net), null, net >= 0 ? 'pos' : 'neg'),
           stat('Stock value (at cost)', money(stockValue), 'Retail value ' + money(retailValue)),
           stat('Write-offs this month', money(rep.writeoffs_total), 'Breakages and losses', Number(rep.writeoffs_total) > 0 ? 'neg' : ''),
           stat('New enquiries', String(newLeads), 'Waiting for a reply')
         ),
         card('Low stock',
-          table(['Product', 'In stock (sqm)', 'Reorder level (sqm)'],
+          table(['Product', 'In stock', 'Reorder level'],
             low.map(function (p) {
-              return [p.product_name, h('span', { class: 'badge ' + (Number(p.stock_on_hand) === 0 ? 'bad' : 'warn') }, qtyFmt(p.stock_on_hand)), qtyFmt(p.reorder_level)];
+              return [productName(p), h('span', { class: 'badge ' + (Number(p.stock_on_hand) === 0 ? 'bad' : 'warn') }, qtyUnit(p.stock_on_hand, p.kind)), qtyUnit(p.reorder_level, p.kind)];
             }), [1, 2]))
       );
     });
@@ -443,33 +531,80 @@
 
   // --------------------------------------------------------------- inventory
 
+  var invKind = '';
+
   function renderInventory() {
     return loadProducts().then(function () {
       var e = editing;
+      var kindSel = h('select', { required: true },
+        Object.keys(KIND_LABELS).map(function (k) { return h('option', { value: k }, KIND_LABELS[k]); }));
+      kindSel.value = e ? (e.kind || 'glass') : (invKind || 'glass');
       var name = h('input', { type: 'text', required: true, maxlength: 120, value: e ? e.product_name : '' });
       var category = h('input', { type: 'text', required: true, maxlength: 80, list: 'categories', value: e ? e.category : '' });
-      var cats = {};
-      products.forEach(function (p) { cats[p.category] = true; });
+      var colour = h('input', { type: 'text', maxlength: 60, list: 'colours', placeholder: 'e.g. Bronze, White, Silver', value: e ? (e.colour || '') : '' });
+      var cats = { Aluminium: true, Accessories: true };
+      var colours = {};
+      products.forEach(function (p) { cats[p.category] = true; if (p.colour) colours[p.colour] = true; });
       var datalist = h('datalist', { id: 'categories' }, Object.keys(cats).map(function (c) { return h('option', { value: c }); }));
+      var colourList = h('datalist', { id: 'colours' }, Object.keys(colours).map(function (c) { return h('option', { value: c }); }));
       var cost = numberInput({ min: '0', step: '0.01', value: e ? e.unit_cost : '' });
       var price = numberInput({ min: '0', step: '0.01', value: e ? e.selling_price : '' });
       var cutPrice = numberInput({ min: '0', step: '0.01', value: e ? e.cut_price : '0' });
       var sheetW = numberInput({ min: '1', step: '1', value: e ? e.sheet_width_mm : '1830' });
       var sheetH = numberInput({ min: '1', step: '1', value: e ? e.sheet_height_mm : '2440' });
+      var lengthMm = numberInput({ min: '1', step: '1', placeholder: 'e.g. 6000', value: e && e.length_mm ? e.length_mm : '' });
       var reorder = numberInput({ min: '0', step: '0.01', value: e ? e.reorder_level : '0' });
       var opening = e ? null : numberInput({ min: '0', step: '0.01', value: '0' });
+      var perLength = h('p', { class: 'hint' }, '');
+
+      var fColour = field('Colour / finish (optional)', colour);
+      var fCost = field('', cost), fPrice = field('', price), fCut = field('', cutPrice);
+      var fSheetW = field('Sheet width (mm)', sheetW), fSheetH = field('Sheet height (mm)', sheetH);
+      var fLength = field('Full length (mm)', lengthMm);
+      var fReorder = field('', reorder), fOpening = opening ? field('', opening) : null;
+
+      function show(f, on) { f.style.display = on ? '' : 'none'; f.querySelector('input,select').required = on && f !== fColour; }
+      function setLabel(f, text) { f.firstChild.textContent = text; }
+
+      function layout() {
+        var k = kindSel.value, u = unitOf(k);
+        var each = k === 'accessory';
+        setLabel(fCost, each ? 'Cost each ($)' : 'Cost per ' + u + ' ($)');
+        setLabel(fPrice, each ? 'Price each ($)' : k === 'profile' ? 'Full-length price per m ($)' : 'Whole-sheet price per sqm ($)');
+        setLabel(fCut, k === 'profile' ? 'Cut-to-length price per m ($)' : 'Cut-to-size price per sqm ($)');
+        setLabel(fReorder, 'Reorder level (' + u + ')');
+        if (fOpening) setLabel(fOpening, 'Opening stock (' + u + ')');
+        [reorder, opening].forEach(function (i) { if (i) i.step = each ? '1' : '0.01'; });
+        show(fCut, !each);
+        show(fSheetW, k === 'glass');
+        show(fSheetH, k === 'glass');
+        show(fLength, k === 'profile');
+        var len = parseInt(lengthMm.value, 10);
+        perLength.textContent = k === 'profile' && len > 0
+          ? 'Per full length of ' + len + ' mm: cost ' + money((parseFloat(cost.value) || 0) * len / 1000) +
+            ', price ' + money((parseFloat(price.value) || 0) * len / 1000) + '. Stock is counted in metres.'
+          : k === 'accessory' ? 'Accessories are counted and sold in whole pieces.' : '';
+      }
+      kindSel.addEventListener('change', layout);
+      [cost, price, lengthMm].forEach(function (i) { i.addEventListener('input', layout); });
 
       var form = h('form', { onsubmit: submitHandler(function () {
+        var k = kindSel.value;
         var row = {
+          kind: k,
           product_name: name.value.trim(),
           category: category.value.trim(),
+          colour: colour.value.trim() || null,
           unit_cost: parseFloat(cost.value),
           selling_price: parseFloat(price.value),
-          cut_price: parseFloat(cutPrice.value),
-          sheet_width_mm: parseInt(sheetW.value, 10),
-          sheet_height_mm: parseInt(sheetH.value, 10),
+          cut_price: k === 'accessory' ? 0 : parseFloat(cutPrice.value),
+          length_mm: k === 'profile' ? parseInt(lengthMm.value, 10) : null,
           reorder_level: parseFloat(reorder.value)
         };
+        if (k === 'glass') {
+          row.sheet_width_mm = parseInt(sheetW.value, 10);
+          row.sheet_height_mm = parseInt(sheetH.value, 10);
+        }
         if (e) {
           return db.from('inventory').update(Object.assign({ updated_at: new Date().toISOString() }, row)).eq('id', e.id).then(function (r) {
             must(r);
@@ -487,23 +622,30 @@
         });
       }, e ? 'Product updated' : 'Product added') },
         h('div', { class: 'form-grid' },
-          field('Product name', name), field('Category', category), datalist,
-          field('Cost per sqm ($)', cost), field('Whole-sheet price per sqm ($)', price), field('Cut-to-size price per sqm ($)', cutPrice),
-          field('Sheet width (mm)', sheetW), field('Sheet height (mm)', sheetH),
-          field('Reorder level (sqm)', reorder), opening ? field('Opening stock (sqm)', opening) : null),
+          field('Type', kindSel), field('Product name', name), field('Category', category), datalist, fColour, colourList,
+          fCost, fPrice, fCut, fSheetW, fSheetH, fLength, fReorder, fOpening),
+        perLength,
         h('div', { class: 'form-actions' },
           h('button', { type: 'submit', class: 'btn btn-primary' }, e ? 'Save changes' : 'Add product'),
           e ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () { editing = null; showTab('inventory'); } }, 'Cancel') : null),
-        h('p', { class: 'hint' }, 'Stock quantities change only through Purchases, Sales and Breakages & Loss, so the books always match the shelf.')
+        h('p', { class: 'hint' }, 'Stock quantities change only through Purchases, Sales, Fabrication jobs and Breakages & Loss, so the books always match the shelf.')
       );
+      layout();
 
-      var rows = products.map(function (p) {
+      var filter = h('select', { 'aria-label': 'Show product type', onchange: function (ev) { invKind = ev.target.value; showTab('inventory'); } },
+        h('option', { value: '' }, 'All products'),
+        Object.keys(KIND_GROUPS).map(function (k) { return h('option', { value: k }, KIND_GROUPS[k]); }));
+      filter.value = invKind;
+
+      var rows = products.filter(function (p) { return !invKind || (p.kind || 'glass') === invKind; }).map(function (p) {
+        var k = p.kind || 'glass';
         var margin = Number(p.selling_price) > 0 ? ((p.selling_price - p.unit_cost) / p.selling_price) * 100 : 0;
         var low = Number(p.stock_on_hand) <= Number(p.reorder_level);
+        var info = [KIND_LABELS[k], p.colour, k === 'profile' && p.length_mm ? p.length_mm + ' mm lengths' : null].filter(Boolean).join(' \u00b7 ');
         return [
-          p.product_name, p.category,
-          h('span', { class: 'badge ' + (Number(p.stock_on_hand) === 0 ? 'bad' : low ? 'warn' : '') }, qtyFmt(p.stock_on_hand)),
-          money(p.unit_cost), money(p.selling_price), money(p.cut_price), pct(margin),
+          h('div', {}, p.product_name, h('div', { class: 'muted' }, info)), p.category,
+          h('span', { class: 'badge ' + (Number(p.stock_on_hand) === 0 ? 'bad' : low ? 'warn' : '') }, qtyUnit(p.stock_on_hand, k)),
+          priceUnit(p.unit_cost, k), priceUnit(p.selling_price, k), k === 'accessory' ? '\u2014' : priceUnit(p.cut_price, k), pct(margin),
           money(p.stock_on_hand * p.unit_cost),
           h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
             editing = p; showTab('inventory'); window.scrollTo(0, 0);
@@ -514,7 +656,9 @@
       panel.replaceChildren(
         h('h2', {}, 'Inventory'),
         card(e ? 'Edit product' : 'Add product', form),
-        card('Products', table(['Product', 'Category', 'In stock (sqm)', 'Cost / sqm', 'Sheet price / sqm', 'Cut price / sqm', 'Sheet margin', 'Stock value', ''], rows, [2, 3, 4, 5, 6, 7]))
+        card('Products',
+          h('div', { class: 'range' }, field('Show', filter)),
+          table(['Product', 'Category', 'In stock', 'Cost', 'Price', 'Cut price', 'Margin', 'Stock value', ''], rows, [2, 3, 4, 5, 6, 7]))
       );
     });
   }
@@ -529,7 +673,7 @@
 
   function fetchReceipt(id) {
     return db.from('receipts')
-      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name)), ' + VOID_EMBED)
+      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind)), ' + VOID_EMBED)
       .eq('id', id).single().then(must);
   }
 
@@ -546,7 +690,7 @@
       dateLine: fmtDate(r.created_at),
       who: [r.customer_name || 'Walk-in customer', r.customer_phone, r.customer_email].filter(Boolean),
       lines: (r.sales || []).map(function (s) {
-        return { name: s.inventory ? s.inventory.product_name : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount };
+        return { name: s.inventory ? s.inventory.product_name : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount, kind: s.inventory ? s.inventory.kind : null };
       }),
       total: r.total_amount,
       footer: ['Thank you for your business. Please keep this receipt as proof of purchase.'],
@@ -566,7 +710,7 @@
     doc.setFontSize(20); doc.text(d.title, R, y, { align: 'right' });
     doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(90, 90, 90);
     doc.text('913 Industrial Road, Kwekwe, Midlands, Zimbabwe', L, y + 6);
-    doc.text('+263 77 772 6221  |  info@tacoatrading.com', L, y + 11);
+    doc.text('+263 78 878 7922  |  info@tacoatrading.com', L, y + 11);
     doc.text(d.number, R, y + 6, { align: 'right' });
     doc.text(d.dateLine, R, y + 11, { align: 'right' });
 
@@ -583,8 +727,8 @@
       doc.setFillColor(234, 245, 239); doc.rect(L, y - 5, R - L, 8, 'F');
       doc.setFont('helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(14, 77, 43);
       doc.text('ITEM', L + 2, y);
-      doc.text('QTY (SQM)', 128, y, { align: 'right' });
-      doc.text('PRICE / SQM', 160, y, { align: 'right' });
+      doc.text('QTY', 128, y, { align: 'right' });
+      doc.text('PRICE', 160, y, { align: 'right' });
       doc.text('AMOUNT', R - 2, y, { align: 'right' });
       doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(23, 42, 31);
       y += 8;
@@ -597,8 +741,8 @@
       var rowH = name.length * 5 + 3;
       if (y + rowH > 265) { doc.addPage(); y = 20; header(); }
       doc.text(name, L + 2, y);
-      doc.text(qtyFmt(s.qty), 128, y, { align: 'right' });
-      doc.text(money(s.price), 160, y, { align: 'right' });
+      doc.text(s.qtyText || qtyUnit(s.qty, s.kind), 128, y, { align: 'right' });
+      doc.text(s.priceText || priceUnit(s.price, s.kind), 160, y, { align: 'right' });
       doc.text(money(s.amount), R - 2, y, { align: 'right' });
       y += rowH;
       doc.setDrawColor(230, 238, 233); doc.line(L, y - 3, R, y - 3);
@@ -664,7 +808,8 @@
     } }, r.emailed_at ? 'Email again' : 'Email receipt');
 
     var rows = lines.map(function (s) {
-      return [itemLabel(s.inventory ? s.inventory.product_name : '\u2014', s.detail), qtyFmt(s.qty_sold), money(s.unit_price), money(s.total_amount)];
+      var k = s.inventory ? s.inventory.kind : null;
+      return [itemLabel(s.inventory ? s.inventory.product_name : '\u2014', s.detail), qtyUnit(s.qty_sold, k), priceUnit(s.unit_price, k), money(s.total_amount)];
     });
     var totalRow = ['Total', '', '', money(r.total_amount)];
     totalRow.rowClass = 'total';
@@ -673,7 +818,7 @@
     var closeBtn = h('button', { type: 'button', class: 'btn btn-small', onclick: function () { viewingReceipt = null; showTab('sales'); } }, 'Close');
     var meta = h('p', { class: 'muted' }, fmtDate(r.created_at) + ' \u00b7 ' +
       (r.customer_name || 'Walk-in customer') + (r.customer_phone ? ' \u00b7 ' + r.customer_phone : ''));
-    var itemsTable = table(['Item', 'Qty (sqm)', 'Price / sqm', 'Amount'], rows, [1, 2, 3]);
+    var itemsTable = table(['Item', 'Qty', 'Price', 'Amount'], rows, [1, 2, 3]);
 
     if (r.voided_at) {
       var v = r.voids || {};
@@ -756,12 +901,12 @@
         var rows = cart.map(function (c, i) {
           var amount = Math.round(c.qty * c.price * 100) / 100;
           sum += amount;
-          return [itemLabel(c.name, c.detail), qtyFmt(c.qty), money(c.price), money(amount),
+          return [itemLabel(c.name, c.detail), qtyUnit(c.qty, c.kind), priceUnit(c.price, c.kind), money(amount),
             h('button', { type: 'button', class: 'btn btn-small', onclick: function () { cart.splice(i, 1); redrawCart(); } }, 'Remove')];
         });
         total.textContent = money(sum);
         cartBox.replaceChildren(cart.length
-          ? table(['Item', 'Qty (sqm)', 'Price / sqm', 'Amount', ''], rows, [1, 2, 3])
+          ? table(['Item', 'Qty', 'Price', 'Amount', ''], rows, [1, 2, 3])
           : h('p', { class: 'empty' }, 'No items added yet.'));
       }
 
@@ -797,7 +942,7 @@
 
       panel.replaceChildren(
         h('h2', {}, 'Sales'),
-        open ? receiptCard(open) : null,
+        open ? receiptCard(open) : '',
         card('New sale', form),
         card('Receipts',
           historyFilters('sales', [{ key: 'q', label: 'Search', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Receipt no., name, phone, email' }) }]),
@@ -811,7 +956,7 @@
 
   function renderPurchases() {
     var hs = hist('purchases');
-    var purchasesQuery = db.from('purchases').select('*, inventory(product_name), ' + VOID_EMBED, { count: 'exact' });
+    var purchasesQuery = db.from('purchases').select('*, inventory(product_name, kind), ' + VOID_EMBED, { count: 'exact' });
     if (hs.product) purchasesQuery = purchasesQuery.eq('product_id', hs.product);
     if (searchText(hs.supplier)) purchasesQuery = purchasesQuery.ilike('supplier', '%' + searchText(hs.supplier) + '%');
     return Promise.all([
@@ -824,19 +969,47 @@
       var qty = numberInput({ min: '0.01', step: '0.01', value: '1' });
       var cost = numberInput({ min: '0', step: '0.01' });
       var supplier = h('input', { type: 'text', maxlength: 120 });
+      var fQty = field('Quantity received (sqm)', qty);
+      var fCost = field('Cost per sqm ($)', cost);
+      var conv = h('p', { class: 'hint' }, '');
+
+      // Profiles are received in full lengths at a cost per length; stock and cost are kept per metre.
+      function lengthM() {
+        var p = productById(product.value);
+        return p && p.kind === 'profile' && Number(p.length_mm) > 0 ? Number(p.length_mm) / 1000 : 0;
+      }
+      function relabel() {
+        var p = productById(product.value);
+        var k = p ? p.kind || 'glass' : 'glass';
+        var m = lengthM();
+        fQty.firstChild.textContent = m ? 'Lengths received' : k === 'accessory' ? 'Pieces received' : 'Quantity received (' + unitOf(k) + ')';
+        fCost.firstChild.textContent = m ? 'Cost per length ($)' : k === 'accessory' ? 'Cost each ($)' : 'Cost per ' + unitOf(k) + ' ($)';
+        qty.step = m || k === 'accessory' ? '1' : '0.01';
+        qty.min = m || k === 'accessory' ? '1' : '0.01';
+        var n = parseFloat(qty.value), c = parseFloat(cost.value);
+        conv.textContent = m && n > 0 ? '= ' + qtyFmt(n * m) + ' m' + (c >= 0 ? ' at ' + money(c / m) + ' / m' : '') : '';
+      }
       product.addEventListener('change', function () {
         var p = productById(product.value);
-        cost.value = p ? p.unit_cost : '';
+        var m = lengthM();
+        cost.value = p ? Math.round(Number(p.unit_cost) * (m || 1) * 100) / 100 : '';
+        relabel();
       });
+      qty.addEventListener('input', relabel);
+      cost.addEventListener('input', relabel);
 
       var form = h('form', { onsubmit: submitHandler(function () {
+        var m = lengthM();
         return db.rpc('record_purchase', {
-          p_product_id: product.value, p_qty: parseFloat(qty.value),
-          p_unit_cost: parseFloat(cost.value), p_supplier: supplier.value
+          p_product_id: product.value,
+          p_qty: m ? Math.round(parseFloat(qty.value) * m * 100) / 100 : parseFloat(qty.value),
+          p_unit_cost: m ? parseFloat(cost.value) / m : parseFloat(cost.value),
+          p_supplier: supplier.value
         }).then(must);
       }, 'Stock received') },
         h('div', { class: 'form-grid' },
-          field('Product', product), field('Quantity received (sqm)', qty), field('Cost per sqm ($)', cost), field('Supplier (optional)', supplier)),
+          field('Product', product), fQty, fCost, field('Supplier (optional)', supplier)),
+        conv,
         h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Receive stock')),
         h('p', { class: 'hint' }, 'The product cost is updated to the average of existing stock and this delivery.')
       );
@@ -848,17 +1021,18 @@
           historyFilters('purchases', [
             { key: 'product', label: 'Product', el: productFilter() },
             { key: 'supplier', label: 'Supplier', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Any supplier' }) }]),
-          table(['Date', 'Product', 'Qty (sqm)', 'Cost / sqm', 'Total', 'Supplier', ''],
+          table(['Date', 'Product', 'Qty', 'Unit cost', 'Total', 'Supplier', ''],
           history.map(function (p) {
             var name = p.inventory ? p.inventory.product_name : '—';
-            return voidedRow([fmtDate(p.created_at), name, qtyFmt(p.qty_bought),
-              money(p.unit_cost), money(p.total_cost), p.supplier || '—',
+            var k = p.inventory ? p.inventory.kind : null;
+            return voidedRow([fmtDate(p.created_at), name, qtyUnit(p.qty_bought, k),
+              priceUnit(p.unit_cost, k), money(p.total_cost), p.supplier || '—',
               voidCell(p, function () {
                 openVoidDialog({
                   title: 'Purchase',
-                  details: [fmtDate(p.created_at), qtyFmt(p.qty_bought) + ' sqm of ' + name + ' @ ' + money(p.unit_cost),
+                  details: [fmtDate(p.created_at), qtyUnit(p.qty_bought, k) + ' of ' + name + ' @ ' + priceUnit(p.unit_cost, k),
                     'Total ' + money(p.total_cost) + (p.supplier ? ' from ' + p.supplier : '')],
-                  effect: 'Removes ' + qtyFmt(p.qty_bought) + ' sqm from stock, recalculates the average cost and reverses ' +
+                  effect: 'Removes ' + qtyUnit(p.qty_bought, k) + ' from stock, recalculates the average cost and reverses ' +
                     money(p.total_cost) + ' in the ledger. Not possible if some of this stock has already been sold.',
                   rpc: 'void_purchase',
                   params: { p_purchase_id: p.id }
@@ -894,7 +1068,7 @@
 
   function renderAdjustments() {
     var hs = hist('adjustments');
-    var adjQuery = db.from('stock_adjustments').select('*, inventory(product_name), ' + VOID_EMBED, { count: 'exact' });
+    var adjQuery = db.from('stock_adjustments').select('*, inventory(product_name, kind), ' + VOID_EMBED, { count: 'exact' });
     if (hs.product) adjQuery = adjQuery.eq('product_id', hs.product);
     if (hs.type) adjQuery = adjQuery.eq('adjustment_type', hs.type);
     return Promise.all([
@@ -909,6 +1083,13 @@
       var reason = h('input', { type: 'text', required: true, maxlength: 200, placeholder: 'What happened?' });
       var hint = h('p', { class: 'hint' }, ADJ_HINTS.breakage);
       type.addEventListener('change', function () { hint.textContent = ADJ_HINTS[type.value]; });
+      var fQty = field('Quantity (sqm)', qty);
+      product.addEventListener('change', function () {
+        var p = productById(product.value);
+        var k = p ? p.kind || 'glass' : 'glass';
+        fQty.firstChild.textContent = 'Quantity (' + unitOf(k) + ')';
+        qty.step = k === 'accessory' ? '1' : '0.01';
+      });
 
       var form = h('form', { onsubmit: submitHandler(function () {
         return db.rpc('record_adjustment', {
@@ -916,7 +1097,7 @@
         }).then(must);
       }, 'Adjustment recorded') },
         h('div', { class: 'form-grid' },
-          field('Product', product), field('Type', type), field('Quantity (sqm)', qty), field('Reason', reason)),
+          field('Product', product), field('Type', type), fQty, field('Reason', reason)),
         h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Record')),
         hint
       );
@@ -929,17 +1110,18 @@
             { key: 'product', label: 'Product', el: productFilter() },
             { key: 'type', label: 'Type', el: h('select', {}, h('option', { value: '' }, 'All types'),
               Object.keys(ADJ_LABELS).map(function (k) { return h('option', { value: k }, ADJ_LABELS[k]); })) }]),
-          table(['Date', 'Product', 'Type', 'Qty (sqm)', 'Reason', ''],
+          table(['Date', 'Product', 'Type', 'Qty', 'Reason', ''],
           history.map(function (a) {
             var name = a.inventory ? a.inventory.product_name : '—';
             var label = ADJ_LABELS[a.adjustment_type] || a.adjustment_type;
+            var k = a.inventory ? a.inventory.kind : null;
             return voidedRow([fmtDate(a.created_at), name,
               h('span', { class: 'badge ' + (a.adjustment_type === 'breakage' || a.adjustment_type === 'loss' ? 'bad' : '') }, label),
-              qtyFmt(a.qty), a.reason || '—',
+              qtyUnit(a.qty, k), a.reason || '—',
               voidCell(a, function () {
                 openVoidDialog({
                   title: 'Adjustment',
-                  details: [fmtDate(a.created_at), label + ': ' + qtyFmt(a.qty) + ' sqm of ' + name, a.reason || ''].filter(Boolean),
+                  details: [fmtDate(a.created_at), label + ': ' + qtyUnit(a.qty, k) + ' of ' + name, a.reason || ''].filter(Boolean),
                   effect: ADJ_VOID_EFFECTS[a.adjustment_type] || 'Reverses this stock change.',
                   rpc: 'void_adjustment',
                   params: { p_adjustment_id: a.id }
@@ -975,7 +1157,8 @@
     return Promise.all([
       db.rpc('accounting_report', { p_from: r.from, p_to: r.to }),
       ledgerQuery,
-      voidsQuery
+      voidsQuery,
+      loadProducts()
     ]).then(function (res) {
       var rep = must(res[0])[0];
       var ledger = must(res[1]);
@@ -1004,8 +1187,10 @@
       }
       var net = Number(rep.net_profit);
       var pnl = table(['Profit & loss', 'Amount'], [
-        line('Sales revenue', rep.revenue_total),
+        line('Counter sales revenue', rep.revenue_total),
         line('Less: cost of goods sold', -rep.cogs_total),
+        line('Fabrication payments received', rep.job_revenue_total),
+        line('Less: fabrication materials used', -rep.job_materials_total),
         line('Less: breakages and losses', -rep.writeoffs_total),
         line('Gross profit', rep.gross_profit, { total: true }),
         line('Less: expenses', -rep.expenses_total),
@@ -1026,7 +1211,8 @@
       panel.replaceChildren(
         h('h2', {}, 'Accounting'),
         filter,
-        card('', pnl, h('p', { class: 'hint' }, 'Stock bought in this period: ' + money(rep.purchases_total) + ' (cash spent; it becomes cost of goods sold when sold).')),
+        card('', pnl, h('p', { class: 'hint' }, 'Stock bought in this period: ' + money(rep.purchases_total) + ' (cash spent; it becomes cost of goods sold when sold). ' +
+          'Fabrication is counted when the customer pays and when materials leave stock for a job.')),
         card('Add expense or income', entryForm),
         card('Ledger (latest 200 in period)', table(['Date', 'Type', 'Description', 'Amount'],
           ledger.map(function (l) {
@@ -1046,13 +1232,18 @@
   function voidSubject(v) {
     var s = v.snapshot || {};
     if (v.entity_type === 'purchase') {
-      return 'Purchase: ' + qtyFmt(s.qty_bought) + ' sqm ' + (s.product_name || '') + ' (' + money(s.total_cost) + ')';
+      return 'Purchase: ' + qtyUnit(s.qty_bought, snapKind(s)) + ' ' + (s.product_name || '') + ' (' + money(s.total_cost) + ')';
     }
     if (v.entity_type === 'receipt') {
       return 'Receipt ' + receiptNo(s.receipt_no) + ' (' + money(s.total_amount) + (s.customer_name ? ', ' + s.customer_name : '') + ')';
     }
-    return (ADJ_LABELS[s.adjustment_type] || 'Adjustment') + ': ' + qtyFmt(s.qty) + ' sqm ' + (s.product_name || '');
+    if (v.entity_type === 'job_payment') {
+      return 'Job payment: ' + jobNo(s.job_no) + ' (' + money(s.amount) + (s.customer_name ? ', ' + s.customer_name : '') + ')';
+    }
+    return (ADJ_LABELS[s.adjustment_type] || 'Adjustment') + ': ' + qtyUnit(s.qty, snapKind(s)) + ' ' + (s.product_name || '');
   }
+
+  function snapKind(s) { var p = productById(s.product_id); return p ? p.kind : null; }
 
   // ------------------------------------------------------------------- leads
 
@@ -1061,7 +1252,8 @@
   var INQUIRY_LABELS = {
     'clear-float': 'clear float glass', reflective: 'reflective glass', mirror: 'mirror glass',
     frosted: 'frosted glass', tinted: 'tinted glass', laminated: 'laminated glass',
-    patterned: 'patterned glass', bulk: 'bulk order', other: 'glass'
+    patterned: 'patterned glass', bulk: 'bulk order', other: 'glass',
+    aluminium: 'aluminium and accessories', 'windows-doors': 'custom windows and doors'
   };
 
   function sendReply(lead, subject, message) {
@@ -1085,7 +1277,7 @@
     var subject = h('input', { type: 'text', required: true, maxlength: 200,
       value: 'Re: Your Tacoa enquiry about ' + (INQUIRY_LABELS[lead.inquiry_type] || 'glass') });
     var message = h('textarea', { required: true, rows: '9', maxlength: 10000 });
-    message.value = 'Hi ' + lead.first_name + ',\n\nThank you for contacting Tacoa General Trading.\n\n\n\nKind regards,\nTacoa General Trading\n+263 77 772 6221\ninfo@tacoatrading.com';
+    message.value = 'Hi ' + lead.first_name + ',\n\nThank you for contacting Tacoa General Trading.\n\n\n\nKind regards,\nTacoa General Trading\n+263 78 878 7922\ninfo@tacoatrading.com';
 
     var form = h('form', { onsubmit: submitHandler(function () {
       return sendReply(lead, subject.value.trim(), message.value.trim()).then(function () { replyingTo = null; });
@@ -1120,7 +1312,18 @@
         quoteDraft.leadMessage = l.message || '';
         viewingQuote = null;
         showTab('quotes'); window.scrollTo(0, 0);
-      } }, 'Create quote'));
+      } }, 'Create quote'),
+      h('button', { type: 'button', class: 'btn btn-small', style: 'margin-top:4px', onclick: function () {
+        jobDraft = newJobDraft();
+        jobDraft.name = (l.first_name + ' ' + l.last_name).trim();
+        jobDraft.phone = l.phone || '';
+        jobDraft.email = l.email || '';
+        jobDraft.site = l.location || '';
+        jobDraft.leadId = l.id;
+        jobDraft.leadMessage = l.message || '';
+        viewingJob = null;
+        showTab('jobs'); window.scrollTo(0, 0);
+      } }, 'Create job'));
     }
 
     return Promise.all([
@@ -1165,7 +1368,7 @@
       var target = replyingTo ? leads.filter(function (l) { return l.id === replyingTo; })[0] : null;
       panel.replaceChildren(
         h('h2', {}, 'Enquiries'),
-        target ? replyCard(target, byLead[target.id] || []) : null,
+        target ? replyCard(target, byLead[target.id] || []) : '',
         card('', table(['Received', 'Name', 'Contact', 'Type', 'Message', 'Status', 'Actions'], rows))
       );
     });
@@ -1189,7 +1392,7 @@
 
   function fetchQuote(id) {
     return db.from('quotes')
-      .select('*, quote_items(description, detail, qty, unit_price, total_amount)')
+      .select('*, quote_items(description, detail, qty, unit_price, total_amount, inventory(kind))')
       .eq('id', id).single().then(must);
   }
 
@@ -1197,14 +1400,14 @@
     var f = firstName(q.customer_name);
     var footer = [];
     if (q.notes) footer.push('Notes: ' + q.notes);
-    footer.push('Prices are subject to stock availability. To go ahead, reply to this quote or call us on +263 77 772 6221.');
+    footer.push('Prices are subject to stock availability. To go ahead, reply to this quote or call us on +263 78 878 7922.');
     return {
       title: 'QUOTATION',
       number: quoteNo(q.quote_no),
       dateLine: 'Valid until ' + validText(q.valid_until),
       who: [q.customer_name || 'Customer', q.customer_phone, q.customer_email].filter(Boolean),
       lines: (q.quote_items || []).map(function (i) {
-        return { name: i.description, detail: i.detail, qty: i.qty, price: i.unit_price, amount: i.total_amount };
+        return { name: i.description, detail: i.detail, qty: i.qty, price: i.unit_price, amount: i.total_amount, kind: i.inventory ? i.inventory.kind : null };
       }),
       total: q.total_amount,
       footer: footer,
@@ -1224,7 +1427,8 @@
     var spec = quoteSpec(q);
     var isOpen = q.status === 'open';
     var rows = (q.quote_items || []).map(function (i) {
-      return [itemLabel(i.description, i.detail), qtyFmt(i.qty), money(i.unit_price), money(i.total_amount)];
+      var k = i.inventory ? i.inventory.kind : null;
+      return [itemLabel(i.description, i.detail), qtyUnit(i.qty, k), priceUnit(i.unit_price, k), money(i.total_amount)];
     });
     var totalRow = ['Total', '', '', money(q.total_amount)];
     totalRow.rowClass = 'total';
@@ -1270,7 +1474,7 @@
       h('p', { class: 'muted' }, fmtDate(q.created_at) + ' \u00b7 ' + (q.customer_name || 'Customer') +
         (q.customer_phone ? ' \u00b7 ' + q.customer_phone : '') + ' \u00b7 valid until ' + validText(q.valid_until) + ' \u00b7 ',
         quoteStatusBadge(q)),
-      table(['Item', 'Qty (sqm)', 'Price / sqm', 'Amount'], rows, [1, 2, 3]),
+      table(['Item', 'Qty', 'Price', 'Amount'], rows, [1, 2, 3]),
       q.notes ? h('p', { class: 'msg-cell' }, 'Notes: ' + q.notes) : null,
       h('div', { class: 'form-actions' },
         h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { buildPdf(spec).save(spec.fileName); } }, 'Download PDF'),
@@ -1322,12 +1526,12 @@
         var rows = quoteItems.map(function (c, i) {
           var amount = Math.round(c.qty * c.price * 100) / 100;
           sum += amount;
-          return [itemLabel(c.name, c.detail), qtyFmt(c.qty), money(c.price), money(amount),
+          return [itemLabel(c.name, c.detail), qtyUnit(c.qty, c.kind), priceUnit(c.price, c.kind), money(amount),
             h('button', { type: 'button', class: 'btn btn-small', onclick: function () { quoteItems.splice(i, 1); redraw(); } }, 'Remove')];
         });
         total.textContent = money(sum);
         itemsBox.replaceChildren(quoteItems.length
-          ? table(['Item', 'Qty (sqm)', 'Price / sqm', 'Amount', ''], rows, [1, 2, 3])
+          ? table(['Item', 'Qty', 'Price', 'Amount', ''], rows, [1, 2, 3])
           : h('p', { class: 'empty' }, 'No items added yet.'));
       }
 
@@ -1371,9 +1575,453 @@
 
       panel.replaceChildren(
         h('h2', {}, 'Quotes'),
-        open ? quoteCard(open) : null,
+        open ? quoteCard(open) : '',
         card('New quote', form),
         card('Recent quotes', table(['Quote', 'Date', 'Customer', 'Total', 'Valid until', 'Status', ''], rows, [3]))
+      );
+    });
+  }
+
+  // ------------------------------------------------------------- fabrication
+  // A job is quoted to the customer as priced lines (windows, doors, installation...).
+  // Its materials list is internal: stock is only taken when production starts.
+
+  var JOB_STATUS = {
+    quote: 'Quote', accepted: 'Accepted', in_production: 'In production',
+    ready: 'Ready', completed: 'Completed', cancelled: 'Cancelled'
+  };
+  var LINE_TYPES = { item: 'Window / door / item', installation: 'Installation', other: 'Other (transport, extras\u2026)' };
+  var PAY_METHODS = ['Cash', 'EcoCash', 'Bank transfer', 'Card', 'Other'];
+
+  var viewingJob = null;
+  var jobDraft = newJobDraft();
+
+  function newJobDraft() {
+    return { id: null, no: null, title: '', name: '', phone: '', email: '', site: '', notes: '', days: '14', labour: '0',
+      lines: [], materials: [], leadId: null, leadMessage: '' };
+  }
+
+  function jobNo(n) { return 'JOB-' + String(n).padStart(6, '0'); }
+  function round2(n) { return Math.round(n * 100) / 100; }
+
+  function jobBadge(j) {
+    if (j.status === 'quote' && j.valid_until && j.valid_until < isoDay(new Date())) return h('span', { class: 'badge warn' }, 'Quote expired');
+    var cls = j.status === 'cancelled' ? 'bad' : j.status === 'quote' ? 'warn' : '';
+    return h('span', { class: 'badge ' + cls }, JOB_STATUS[j.status] || j.status);
+  }
+
+  function lineDetail(l) {
+    var size = l.width_mm && l.height_mm ? l.width_mm + ' x ' + l.height_mm + ' mm' : l.width_mm ? l.width_mm + ' mm' : null;
+    return [size, l.colour].filter(Boolean).join(' \u00b7 ');
+  }
+
+  function activePayments(j) { return (j.job_payments || []).filter(function (p) { return !p.voided_at; }); }
+  function jobPaid(j) { return round2(activePayments(j).reduce(function (s, p) { return s + Number(p.amount); }, 0)); }
+  function materialsCost(list) {
+    return round2(list.reduce(function (s, m) { return s + round2(Number(m.qty) * Number(m.unit_cost)); }, 0));
+  }
+
+  function fetchJob(id) {
+    return db.from('jobs')
+      .select('*, job_lines(*), job_materials(*, inventory(product_name, kind)), job_payments(*, ' + VOID_EMBED + ')')
+      .eq('id', id).single().then(must).then(function (j) {
+        (j.job_lines || []).sort(function (a, b) { return a.position - b.position; });
+        (j.job_materials || []).sort(function (a, b) { return a.created_at < b.created_at ? -1 : 1; });
+        (j.job_payments || []).sort(function (a, b) { return a.created_at < b.created_at ? -1 : 1; });
+        return j;
+      });
+  }
+
+  function jobWho(j) { return [j.customer_name || 'Customer', j.customer_phone, j.customer_email, j.site_address].filter(Boolean); }
+
+  function jobSpec(j) {
+    var f = firstName(j.customer_name);
+    var isQuote = j.status === 'quote';
+    var paid = jobPaid(j);
+    var footer = ['Job: ' + j.title];
+    if (j.notes) footer.push('Notes: ' + j.notes);
+    if (isQuote) footer.push('To go ahead, reply to this quote or call us on +263 78 878 7922.');
+    else footer.push('Paid to date: ' + money(paid) + '. Balance due: ' + money(Number(j.total_amount) - paid) + '.');
+    return {
+      title: isQuote ? 'QUOTATION' : 'ORDER',
+      number: jobNo(j.job_no),
+      dateLine: isQuote && j.valid_until ? 'Valid until ' + validText(j.valid_until) : fmtDate(j.created_at),
+      who: jobWho(j),
+      lines: (j.job_lines || []).map(function (l) {
+        return { name: l.description, detail: lineDetail(l), qtyText: qtyFmt(l.qty), priceText: money(l.unit_price), amount: l.total_amount };
+      }),
+      total: j.total_amount,
+      footer: footer,
+      fileName: (isQuote ? 'Quote-' : 'Order-') + jobNo(j.job_no) + '.pdf',
+      phone: j.customer_phone,
+      whatsappText: (f ? 'Hi ' + f + ', here' : 'Here') + ' is your ' + (isQuote ? 'quotation' : 'order') + ' ' + jobNo(j.job_no) +
+        ' from Tacoa General Trading for ' + j.title + '. Total: ' + money(j.total_amount) +
+        (isQuote && j.valid_until ? ', valid until ' + validText(j.valid_until) + '.' : '. Balance due: ' + money(Number(j.total_amount) - paid) + '.')
+    };
+  }
+
+  function paymentSpec(j, pay) {
+    var f = firstName(j.customer_name);
+    var list = activePayments(j);
+    var upTo = round2(list.filter(function (p) { return p.created_at <= pay.created_at; })
+      .reduce(function (s, p) { return s + Number(p.amount); }, 0));
+    var n = (j.job_payments || []).indexOf(pay) + 1;
+    var number = jobNo(j.job_no) + '-P' + n;
+    return {
+      title: 'PAYMENT RECEIPT',
+      number: number,
+      dateLine: fmtDate(pay.created_at),
+      who: jobWho(j),
+      lines: [{ name: 'Payment towards ' + j.title, detail: [pay.method, pay.note].filter(Boolean).join(' \u00b7 '),
+        qtyText: '1', priceText: money(pay.amount), amount: pay.amount }],
+      total: pay.amount,
+      footer: ['Job ' + jobNo(j.job_no) + ' total: ' + money(j.total_amount) + '. Paid to date: ' + money(upTo) +
+        '. Balance: ' + money(Number(j.total_amount) - upTo) + '.', 'Thank you for your business.'],
+      fileName: 'Payment-' + number + '.pdf',
+      phone: j.customer_phone,
+      whatsappText: (f ? 'Hi ' + f + ', here' : 'Here') + ' is your payment receipt ' + number + ' from Tacoa General Trading. Amount: ' +
+        money(pay.amount) + '. Balance: ' + money(Number(j.total_amount) - upTo) + '. Thank you!'
+    };
+  }
+
+  function draftFromJob(j) {
+    var d = newJobDraft();
+    d.id = j.id; d.no = j.job_no; d.title = j.title || ''; d.name = j.customer_name || ''; d.phone = j.customer_phone || '';
+    d.email = j.customer_email || ''; d.site = j.site_address || ''; d.notes = j.notes || ''; d.labour = String(j.labour_cost || 0);
+    d.days = j.valid_until ? String(Math.max(1, Math.round((new Date(j.valid_until + 'T00:00:00') - new Date(isoDay(new Date()) + 'T00:00:00')) / 864e5))) : '14';
+    d.status = j.status;
+    d.lines = (j.job_lines || []).map(function (l) {
+      return { line_type: l.line_type, description: l.description, width_mm: l.width_mm, height_mm: l.height_mm,
+        colour: l.colour, qty: Number(l.qty), unit_price: Number(l.unit_price) };
+    });
+    d.materials = (j.job_materials || []).map(function (m) {
+      var p = productById(m.product_id);
+      return { product_id: m.product_id, name: p ? productName(p) : (m.inventory ? m.inventory.product_name : 'Product'),
+        kind: p ? p.kind : (m.inventory ? m.inventory.kind : null), qty: Number(m.qty), detail: m.detail,
+        unit_cost: p ? Number(p.unit_cost) : Number(m.unit_cost) };
+    });
+    return d;
+  }
+
+  function jobStatusButton(j, label, status, confirmText, primary) {
+    var btn = h('button', { type: 'button', class: 'btn ' + (primary ? 'btn-primary' : 'btn-small'), onclick: function () {
+      if (confirmText && !window.confirm(confirmText)) return;
+      btn.disabled = true;
+      db.rpc('set_job_status', { p_job_id: j.id, p_status: status, p_reason: null }).then(must).then(function () {
+        toast('Job marked ' + JOB_STATUS[status].toLowerCase(), 'ok');
+        return showTab('jobs');
+      }).catch(function (err) {
+        toast((err && err.message) || 'Could not update the job.', 'error');
+        btn.disabled = false;
+      });
+    } }, label);
+    return btn;
+  }
+
+  function jobCard(j) {
+    var spec = jobSpec(j);
+    var paid = jobPaid(j);
+    var balance = round2(Number(j.total_amount) - paid);
+    var mats = j.job_materials || [];
+    var matCost = materialsCost(mats);
+    var profit = round2(Number(j.total_amount) - matCost - Number(j.labour_cost));
+    var editable = j.status === 'quote' || j.status === 'accepted';
+    var started = j.status === 'in_production' || j.status === 'ready';
+    var closed = j.status === 'completed' || j.status === 'cancelled';
+
+    var rows = (j.job_lines || []).map(function (l) {
+      return [itemLabel(l.description, lineDetail(l)), qtyFmt(l.qty), money(l.unit_price), money(l.total_amount)];
+    });
+    var totalRow = ['Total', '', '', money(j.total_amount)]; totalRow.rowClass = 'total'; rows.push(totalRow);
+    rows.push(['Paid', '', '', money(paid)]);
+    var balRow = ['Balance due', '', '', h('strong', { class: balance > 0 ? 'neg' : 'pos' }, money(balance))]; rows.push(balRow);
+
+    var actions = [
+      h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { buildPdf(spec).save(spec.fileName); } },
+        j.status === 'quote' ? 'Download quote PDF' : 'Download order PDF'),
+      h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { shareOnWhatsApp(spec); } }, 'Send on WhatsApp')
+    ];
+    if (editable) {
+      actions.push(h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+        jobDraft = draftFromJob(j); showTab('jobs').then(function () {
+          var el = document.getElementById('job-form'); if (el) el.scrollIntoView({ behavior: 'smooth' });
+        });
+      } }, 'Edit job'));
+    }
+    actions.push(h('button', { type: 'button', class: 'btn btn-small', onclick: function () { viewingJob = null; showTab('jobs'); } }, 'Close'));
+
+    var steps = [];
+    if (j.status === 'quote') steps.push(jobStatusButton(j, 'Customer accepted', 'accepted', null, true));
+    if (j.status === 'accepted') {
+      steps.push(jobStatusButton(j, 'Start production', 'in_production',
+        'Start production? All ' + mats.length + ' listed materials will be taken out of stock now.', true));
+    }
+    if (j.status === 'in_production') steps.push(jobStatusButton(j, 'Mark ready', 'ready', null, true));
+    if (j.status === 'ready') {
+      steps.push(jobStatusButton(j, 'Mark completed (installed / collected)', 'completed',
+        balance > 0 ? 'The customer still owes ' + money(balance) + '. Mark completed anyway?' : null, true));
+    }
+    if (!closed) {
+      steps.push(h('button', { type: 'button', class: 'btn btn-small btn-danger-outline', onclick: function () {
+        openVoidDialog({
+          title: 'Job',
+          heading: 'Cancel job ' + jobNo(j.job_no),
+          confirmLabel: 'Cancel job',
+          closeLabel: 'Keep job',
+          reasonLabel: 'Reason for cancelling (kept on the job)',
+          placeholder: 'e.g. Customer chose another supplier',
+          done: 'Job cancelled. The reason has been saved.',
+          details: [j.title, j.customer_name || 'Customer', 'Total ' + money(j.total_amount) + ', paid ' + money(paid)],
+          effect: (started ? 'Materials already taken from stock stay used by this job; return any unused stock with a stock count correction. ' : '') +
+            (paid > 0 ? 'Payments are not refunded automatically: void them, or record a refund as an expense.' : 'Nothing has been paid on this job.'),
+          rpc: 'set_job_status',
+          params: { p_job_id: j.id, p_status: 'cancelled' }
+        });
+      } }, 'Cancel job'));
+    }
+
+    // Materials
+    var matRows = mats.map(function (m) {
+      var k = m.inventory ? m.inventory.kind : null;
+      return [m.inventory ? m.inventory.product_name : '\u2014', qtyUnit(m.qty, k), m.detail || '\u2014',
+        money(round2(Number(m.qty) * Number(m.unit_cost))),
+        m.issued_at ? h('span', { class: 'badge' }, 'Taken ' + fmtDate(m.issued_at)) : h('span', { class: 'badge warn' }, 'Not yet')];
+    });
+    var extra = started ? itemEntry(function (item) {
+      db.rpc('add_job_material', { p_job_id: j.id, p_product_id: item.product_id, p_qty: item.qty, p_detail: item.detail })
+        .then(must).then(function () {
+          toast(qtyUnit(item.qty, item.kind) + ' of ' + item.name + ' taken from stock for this job', 'ok');
+          return showTab('jobs');
+        }).catch(function (err) { toast((err && err.message) || 'Could not add the material.', 'error'); });
+    }, function (p) { return Number(p.stock_on_hand); }, { noPrice: true }) : null;
+
+    // Payments
+    var payRows = (j.job_payments || []).map(function (p) {
+      var ps = p.voided_at ? null : paymentSpec(j, p);
+      return voidedRow([fmtDate(p.created_at), money(p.amount), p.method || '\u2014', p.note || '\u2014', p.received_by || '\u2014',
+        ps ? h('div', {},
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () { buildPdf(ps).save(ps.fileName); } }, 'PDF'), ' ',
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () { shareOnWhatsApp(ps); } }, 'WhatsApp')) : '',
+        voidCell(p, function () {
+          openVoidDialog({
+            title: 'Payment',
+            details: [jobNo(j.job_no) + ' \u00b7 ' + j.title, fmtDate(p.created_at) + ' \u00b7 ' + money(p.amount) + (p.method ? ' (' + p.method + ')' : '')],
+            effect: 'Takes ' + money(p.amount) + ' off what the customer has paid and reverses it in the ledger.',
+            rpc: 'void_job_payment',
+            params: { p_payment_id: p.id }
+          });
+        })], p);
+    });
+    var payForm = null;
+    if (j.status !== 'cancelled' && balance > 0) {
+      var amount = numberInput({ min: '0.01', step: '0.01', max: String(balance), value: String(balance) });
+      var method = h('select', {}, PAY_METHODS.map(function (m) { return h('option', { value: m }, m); }));
+      var note = h('input', { type: 'text', maxlength: 200, placeholder: j.status === 'quote' ? 'e.g. Deposit' : 'e.g. Balance on completion' });
+      payForm = h('form', { onsubmit: submitHandler(function () {
+        return db.rpc('record_job_payment', { p_job_id: j.id, p_amount: parseFloat(amount.value), p_method: method.value, p_note: note.value }).then(must);
+      }, 'Payment recorded') },
+        h('div', { class: 'form-grid' }, field('Amount ($)', amount), field('Method', method), field('Note', note),
+          h('div', {}, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Record payment'))),
+        j.status === 'quote' ? h('p', { class: 'hint' }, 'Recording a payment (e.g. a deposit) also marks the quote accepted.') : null);
+    }
+
+    return card(jobNo(j.job_no) + ' \u00b7 ' + j.title,
+      h('p', { class: 'muted' }, [j.customer_name || 'Customer', j.customer_phone, j.site_address, 'created ' + fmtDate(j.created_at)]
+        .filter(Boolean).join(' \u00b7 ') + ' \u00b7 ', jobBadge(j)),
+      j.status === 'cancelled' ? h('p', { class: 'form-error' }, 'Cancelled ' + fmtDate(j.cancelled_at) + '. Reason: ' + (j.cancel_reason || '\u2014')) : null,
+      table(['Item', 'Qty', 'Price each', 'Amount'], rows, [1, 2, 3]),
+      j.notes ? h('p', { class: 'msg-cell' }, 'Notes: ' + j.notes) : null,
+      h('div', { class: 'form-actions' }, actions),
+      steps.length ? h('div', { class: 'form-actions' }, steps) : null,
+      j.status === 'accepted' ? h('p', { class: 'hint' }, 'Nothing leaves stock until you press "Start production".') : null,
+
+      h('h3', { style: 'margin-top:22px' }, 'Materials (internal)'),
+      table(['Product', 'Qty', 'Detail', 'Cost', 'Stock'], matRows, [1, 3]),
+      h('p', { class: 'hint' }, 'Materials ' + money(matCost) + ' + labour ' + money(j.labour_cost) + ' = cost ' + money(matCost + Number(j.labour_cost)) +
+        '. Price ' + money(j.total_amount) + ', ' + (closed || started ? '' : 'estimated ') + 'profit ' + money(profit) +
+        (Number(j.total_amount) > 0 ? ' (' + pct(profit / Number(j.total_amount) * 100) + ')' : '') + '.'),
+      extra ? h('div', {}, h('p', { class: 'muted' }, 'Need more material? It is taken from stock straight away:'), extra) : null,
+
+      h('h3', { style: 'margin-top:22px' }, 'Payments'),
+      table(['Date', 'Amount', 'Method', 'Note', 'Received by', 'Receipt', ''], payRows, [1]),
+      payForm);
+  }
+
+  function jobForm() {
+    var d = jobDraft;
+    function bind(el, key) { el.value = d[key]; el.addEventListener('input', function () { d[key] = el.value; }); return el; }
+    var title = bind(h('input', { type: 'text', required: true, maxlength: 200, placeholder: 'e.g. Kitchen windows and sliding door' }), 'title');
+    var customer = bind(h('input', { type: 'text', maxlength: 120 }), 'name');
+    var phone = bind(h('input', { type: 'tel', maxlength: 40, placeholder: '0777 123 456' }), 'phone');
+    var email = bind(h('input', { type: 'email', maxlength: 254, placeholder: 'optional' }), 'email');
+    var site = bind(h('input', { type: 'text', maxlength: 200, placeholder: 'Where it will be installed' }), 'site');
+    var days = bind(h('input', { type: 'number', min: '1', max: '365', step: '1', required: true }), 'days');
+    var labour = bind(h('input', { type: 'number', min: '0', step: '0.01' }), 'labour');
+    var notes = bind(h('textarea', { rows: '3', maxlength: 1000, placeholder: 'Finish, glass type, lead time, payment terms\u2026' }), 'notes');
+
+    // Customer-facing lines
+    var lType = h('select', {}, Object.keys(LINE_TYPES).map(function (k) { return h('option', { value: k }, LINE_TYPES[k]); }));
+    var lDesc = h('input', { type: 'text', maxlength: 200, placeholder: 'e.g. Casement window, 2 opening sashes' });
+    var lW = h('input', { type: 'number', min: '1', step: '1', placeholder: 'mm' });
+    var lH = h('input', { type: 'number', min: '1', step: '1', placeholder: 'mm' });
+    var colours = {};
+    products.forEach(function (p) { if (p.colour) colours[p.colour] = true; });
+    var lColour = h('input', { type: 'text', maxlength: 60, list: 'job-colours', placeholder: 'e.g. Bronze' });
+    var colourList = h('datalist', { id: 'job-colours' }, Object.keys(colours).map(function (c) { return h('option', { value: c }); }));
+    var lQty = h('input', { type: 'number', min: '1', step: '1', value: '1' });
+    var lPrice = h('input', { type: 'number', min: '0', step: '0.01', placeholder: '0.00' });
+    var fW = field('Width (mm)', lW), fH = field('Height (mm)', lH), fColour = field('Colour', lColour);
+    function lineLayout() {
+      var item = lType.value === 'item';
+      [fW, fH, fColour].forEach(function (f) { f.style.display = item ? '' : 'none'; });
+      if (lType.value === 'installation' && !lDesc.value) lDesc.value = 'Installation';
+    }
+    lType.addEventListener('change', lineLayout);
+    function addLine() {
+      var desc = lDesc.value.trim();
+      var qty = parseFloat(lQty.value), price = parseFloat(lPrice.value);
+      var item = lType.value === 'item';
+      if (!desc) { toast('Describe the item.', 'error'); return; }
+      if (!(qty > 0)) { toast('Enter a quantity.', 'error'); return; }
+      if (!(price >= 0)) { toast('Enter the price each.', 'error'); return; }
+      d.lines.push({ line_type: lType.value, description: desc, qty: qty, unit_price: price,
+        width_mm: item && parseInt(lW.value, 10) > 0 ? parseInt(lW.value, 10) : null,
+        height_mm: item && parseInt(lH.value, 10) > 0 ? parseInt(lH.value, 10) : null,
+        colour: item ? lColour.value.trim() || null : null });
+      lDesc.value = ''; lW.value = ''; lH.value = ''; lQty.value = '1'; lPrice.value = '';
+      redraw(); lDesc.focus();
+    }
+    [lDesc, lW, lH, lColour, lQty, lPrice].forEach(function (el) {
+      el.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); addLine(); } });
+    });
+
+    var linesBox = h('div', {});
+    var matsBox = h('div', {});
+    var summary = h('p', { class: 'job-summary' }, '');
+
+    var matEntry = itemEntry(function (item) {
+      d.materials.push({ product_id: item.product_id, name: item.name, kind: item.kind, qty: item.qty, detail: item.detail, unit_cost: item.unit_cost });
+      redraw();
+    }, null, { noPrice: true });
+
+    function redraw() {
+      var total = 0;
+      var rows = d.lines.map(function (l, i) {
+        var amount = round2(l.qty * l.unit_price);
+        total += amount;
+        return [itemLabel(l.description, lineDetail(l)), qtyFmt(l.qty), money(l.unit_price), money(amount),
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () { d.lines.splice(i, 1); redraw(); } }, 'Remove')];
+      });
+      linesBox.replaceChildren(rows.length ? table(['Item', 'Qty', 'Price each', 'Amount', ''], rows, [1, 2, 3])
+        : h('p', { class: 'empty' }, 'No items yet. Add each window, door, installation or extra the customer is paying for.'));
+
+      var cost = 0;
+      var mrows = d.materials.map(function (m, i) {
+        var c = round2(m.qty * m.unit_cost);
+        cost += c;
+        return [itemLabel(m.name, m.detail), qtyUnit(m.qty, m.kind), money(c),
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () { d.materials.splice(i, 1); redraw(); } }, 'Remove')];
+      });
+      matsBox.replaceChildren(mrows.length ? table(['Material', 'Qty', 'Est. cost', ''], mrows, [1, 2])
+        : h('p', { class: 'empty' }, 'No materials yet. List the profiles, glass and accessories this job will use.'));
+
+      total = round2(total); cost = round2(cost);
+      var lab = parseFloat(labour.value) || 0;
+      var profit = round2(total - cost - lab);
+      summary.replaceChildren('Price ', h('strong', {}, money(total)), ' \u2212 materials ' + money(cost) + ' \u2212 labour ' + money(lab) + ' = estimated profit ',
+        h('strong', { class: profit >= 0 ? 'pos' : 'neg' }, money(profit)), total > 0 ? ' (' + pct(profit / total * 100) + ')' : '');
+    }
+    labour.addEventListener('input', redraw);
+
+    var form = h('form', { id: 'job-form', onsubmit: submitHandler(function () {
+      if (!d.lines.length) throw new Error('Add at least one item the customer is paying for.');
+      return db.rpc('save_job', {
+        p_job_id: d.id, p_title: title.value, p_customer: customer.value, p_phone: phone.value, p_email: email.value,
+        p_site: site.value, p_notes: notes.value, p_valid_days: parseInt(days.value, 10), p_labour_cost: parseFloat(labour.value) || 0,
+        p_lines: d.lines, p_materials: d.materials.map(function (m) { return { product_id: m.product_id, qty: m.qty, detail: m.detail }; }),
+        p_lead_id: d.leadId
+      }).then(must).then(function (id) {
+        viewingJob = id;
+        jobDraft = newJobDraft();
+        window.scrollTo(0, 0);
+      });
+    }, d.id ? 'Job saved' : 'Job created. Send the quote from the job below.') },
+      d.leadMessage ? h('div', {}, h('p', { class: 'muted' }, 'Their enquiry:'), h('div', { class: 'msg-cell' }, d.leadMessage)) : null,
+      h('div', { class: 'form-grid' },
+        field('Job title', title), field('Customer name', customer), field('Customer phone (for WhatsApp)', phone),
+        field('Customer email', email), field('Site / installation address', site),
+        d.status && d.status !== 'quote' ? null : field('Quote valid for (days)', days)),
+
+      h('h3', { style: 'margin-top:18px' }, 'What the customer pays for'),
+      h('div', { class: 'form-grid' },
+        field('Type', lType), field('Description', lDesc), fW, fH, fColour, colourList, field('Quantity', lQty), field('Price each ($)', lPrice),
+        h('div', {}, h('button', { type: 'button', class: 'btn btn-small', onclick: addLine }, 'Add item'))),
+      linesBox,
+
+      h('h3', { style: 'margin-top:18px' }, 'Materials and labour (internal, not shown to the customer)'),
+      matEntry,
+      matsBox,
+      h('div', { class: 'form-grid' }, field('Labour cost for this job ($)', labour)),
+      summary,
+      field('Notes (shown on the quote)', notes),
+      h('div', { class: 'form-actions' },
+        h('button', { type: 'submit', class: 'btn btn-primary' }, d.id ? 'Save changes' : 'Create job & quote'),
+        d.id || d.leadId || d.lines.length || d.title
+          ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () { jobDraft = newJobDraft(); showTab('jobs'); } }, d.id ? 'Cancel edit' : 'Clear form')
+          : null),
+      h('p', { class: 'hint' }, 'Stock is only taken when you start production. Until then you can edit the job freely.'));
+    lineLayout();
+    redraw();
+    return form;
+  }
+
+  function renderJobs() {
+    var hs = hist('jobs');
+    var query = db.from('jobs')
+      .select('id, job_no, title, customer_name, total_amount, status, valid_until, created_at, job_payments(amount, voided_at)', { count: 'exact' });
+    if (hs.jobStatus === 'open') query = query.in('status', ['quote', 'accepted', 'in_production', 'ready']);
+    else if (hs.jobStatus) query = query.eq('status', hs.jobStatus);
+    var q = searchText(hs.q);
+    if (q) {
+      var num = q.replace(/^job-?/i, '');
+      query = /^\d+$/.test(num)
+        ? query.or('job_no.eq.' + parseInt(num, 10) + ',customer_phone.ilike.%' + q + '%')
+        : query.or(['title', 'customer_name', 'customer_phone', 'site_address'].map(function (c) { return c + '.ilike.%' + q + '%'; }).join(','));
+    }
+    return Promise.all([
+      loadProducts(),
+      filteredHistory(query, hs),
+      viewingJob ? fetchJob(viewingJob) : Promise.resolve(null)
+    ]).then(function (res) {
+      var list = must(res[1]);
+      var total = res[1].count;
+      var open = res[2];
+
+      var statusSel = h('select', {}, h('option', { value: '' }, 'All'), h('option', { value: 'open' }, 'Open (not completed)'),
+        Object.keys(JOB_STATUS).map(function (k) { return h('option', { value: k }, JOB_STATUS[k]); }));
+
+      var rows = list.map(function (j) {
+        var paid = jobPaid(j);
+        var bal = round2(Number(j.total_amount) - paid);
+        return [jobNo(j.job_no), fmtDate(j.created_at), j.title, j.customer_name || '\u2014', money(j.total_amount), money(paid),
+          j.status === 'cancelled' ? '\u2014' : h('span', { class: bal > 0 ? 'neg' : '' }, money(bal)),
+          jobBadge(j),
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+            viewingJob = j.id; showTab('jobs'); window.scrollTo(0, 0);
+          } }, 'View')];
+      });
+
+      panel.replaceChildren(
+        h('h2', {}, 'Fabrication'),
+        open ? jobCard(open) : '',
+        card(jobDraft.id ? 'Edit ' + jobNo(jobDraft.no) : 'New job / quote', jobForm()),
+        card('Jobs',
+          historyFilters('jobs', [
+            { key: 'jobStatus', label: 'Status', el: statusSel },
+            { key: 'q', label: 'Search', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Job no., title, customer, phone' }) }],
+            { voids: false }),
+          table(['Job', 'Date', 'Title', 'Customer', 'Total', 'Paid', 'Balance', 'Status', ''], rows, [4, 5, 6]),
+          historyFooter('jobs', list.length, total))
       );
     });
   }
@@ -1385,6 +2033,7 @@
     inventory: renderInventory,
     sales: renderSales,
     quotes: renderQuotes,
+    jobs: renderJobs,
     purchases: renderPurchases,
     adjustments: renderAdjustments,
     accounting: renderAccounting,

@@ -1142,3 +1142,19 @@ footer {
 .mt-8  { margin-top: 32px; }
 .mt-12 { margin-top: 48px; }
 .gap-cta { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+
+/* Floating WhatsApp button (added by main.js) */
+.wa-float {
+  position: fixed; right: 20px; bottom: 20px; z-index: 900;
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px 18px; border-radius: 100px;
+  background: #25d366; color: #fff; font-weight: 600; font-size: .92rem;
+  box-shadow: 0 6px 20px rgba(0,0,0,.22); text-decoration: none;
+  transition: transform .2s ease, box-shadow .2s ease;
+}
+.wa-float:hover { transform: translateY(-2px); box-shadow: 0 10px 26px rgba(0,0,0,.28); color: #fff; }
+.wa-float svg { width: 22px; height: 22px; fill: none; stroke: #fff; stroke-width: 2; }
+@media (max-width: 560px) {
+  .wa-float { padding: 14px; right: 14px; bottom: 14px; }
+  .wa-float span { display: none; }
+}

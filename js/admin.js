@@ -230,12 +230,11 @@
 
   // ------------------------------------------------------------------- voids
   // Records are never deleted. A void reverses the stock and money effect and
-  // keeps the reason in the voids table. Must match the window in admin.sql.
-  var VOID_DAYS = 30;
+  // keeps the reason in the voids table.
   var VOID_EMBED = 'voids(reason, voided_by, voided_at)';
 
   function canVoid(row) {
-    return !row.voided_at && new Date(row.created_at).getTime() > Date.now() - VOID_DAYS * 864e5;
+    return !row.voided_at;
   }
 
   // Opens a dialog that requires a reason, then calls the void function.
@@ -752,7 +751,7 @@
                 });
               })], p);
           }), [2, 3, 4])),
-        h('p', { class: 'hint' }, 'Entered something by mistake? Use Void (within ' + VOID_DAYS + ' days). Records are never deleted; the reason is kept for audit.')
+        h('p', { class: 'hint' }, 'Entered something by mistake? Use Void. Records are never deleted; the reason is kept for audit.')
       );
     });
   }
@@ -822,7 +821,7 @@
                 });
               })], a);
           }), [3])),
-        h('p', { class: 'hint' }, 'Entered something by mistake? Use Void (within ' + VOID_DAYS + ' days). Records are never deleted; the reason is kept for audit.')
+        h('p', { class: 'hint' }, 'Entered something by mistake? Use Void. Records are never deleted; the reason is kept for audit.')
       );
     });
   }

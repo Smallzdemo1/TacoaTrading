@@ -395,7 +395,6 @@ $$;
 -- security definer because the ledger tables have no update policy; every
 -- function checks is_admin() itself. Reversals are dated now (when the
 -- mistake was found), like a correcting journal entry.
--- Only records from the last 30 days can be voided.
 -- ---------------------------------------------------------------------------
 create or replace function public.void_purchase(p_purchase_id uuid, p_reason text)
 returns uuid
@@ -416,9 +415,6 @@ begin
   select * into v_p from public.purchases where id = p_purchase_id for update;
   if not found then raise exception 'Purchase not found'; end if;
   if v_p.voided_at is not null then raise exception 'This purchase is already voided'; end if;
-  if v_p.created_at < now() - interval '30 days' then
-    raise exception 'Purchases older than 30 days cannot be voided. Record a stock adjustment instead.';
-  end if;
 
   select * into v_inv from public.inventory where id = v_p.product_id for update;
   if not found then raise exception 'Product not found'; end if;
@@ -474,9 +470,6 @@ begin
   select * into v_r from public.receipts where id = p_receipt_id for update;
   if not found then raise exception 'Receipt not found'; end if;
   if v_r.voided_at is not null then raise exception 'This receipt is already voided'; end if;
-  if v_r.created_at < now() - interval '30 days' then
-    raise exception 'Receipts older than 30 days cannot be voided. Record a customer return instead.';
-  end if;
 
   select coalesce(jsonb_agg(to_jsonb(s) || jsonb_build_object('product_name', i.product_name)), '[]'::jsonb),
          coalesce(sum(s.total_amount), 0)
@@ -531,9 +524,6 @@ begin
   select * into v_a from public.stock_adjustments where id = p_adjustment_id for update;
   if not found then raise exception 'Adjustment not found'; end if;
   if v_a.voided_at is not null then raise exception 'This adjustment is already voided'; end if;
-  if v_a.created_at < now() - interval '30 days' then
-    raise exception 'Adjustments older than 30 days cannot be voided. Record a stock count correction instead.';
-  end if;
 
   select * into v_inv from public.inventory where id = v_a.product_id for update;
   if not found then raise exception 'Product not found'; end if;

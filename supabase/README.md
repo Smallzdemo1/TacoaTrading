@@ -75,6 +75,8 @@ Mistakes are fixed with **Void**, never by deleting. Purchases, sales receipts, 
 
 Open `admin.html` and sign in.
 
+**Admin app and alerts.** The admin is an installable app (`admin.webmanifest`, `admin-sw.js` scoped to `/admin`, icons in `assets/icons/`). Install it from the browser's install button (Android/Windows/Mac) or Safari's Share > Add to Home Screen (iPhone/iPad, iOS 16.4+). "Turn on alerts" stores the device's web-push subscription in `push_subscriptions`; `submit-quote` then sends a push to every device for each new enquiry (secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; the public key is also in `js/supabase-config.js`). While the admin is open, new enquiries also arrive live (Supabase Realtime on `leads`) with a sound, and the count of "new" enquiries shows on the Enquiries tab and app icon. Signing out turns alerts off on that device.
+
 ## 7) Useful tables for the business
 
 - `leads` — inbound quote requests

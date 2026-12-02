@@ -1261,3 +1261,64 @@ revoke all on function public.decline_quote(uuid) from public, anon;
 grant execute on function public.create_quote(jsonb, text, text, text, integer, text, uuid) to authenticated;
 grant execute on function public.accept_quote(uuid) to authenticated;
 grant execute on function public.decline_quote(uuid) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Admin app alerts. Each device that turns on alerts stores its web-push
+-- subscription here; submit-quote (service role) sends a push to every row
+-- when an enquiry arrives. Admins manage their own devices via the functions
+-- below; there is no direct table access.
+-- ---------------------------------------------------------------------------
+create table if not exists public.push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  user_email text not null,
+  device text,
+  created_at timestamptz not null default now(),
+  last_used_at timestamptz
+);
+alter table public.push_subscriptions enable row level security;
+
+create or replace function public.save_push_subscription(p_endpoint text, p_p256dh text, p_auth text, p_device text default null)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if p_endpoint is null or p_endpoint !~ '^https://' or char_length(p_endpoint) > 1000 then raise exception 'Invalid subscription'; end if;
+  if nullif(p_p256dh, '') is null or nullif(p_auth, '') is null then raise exception 'Invalid subscription'; end if;
+  insert into public.push_subscriptions (endpoint, p256dh, auth, user_email, device)
+  values (p_endpoint, p_p256dh, p_auth, lower(auth.jwt() ->> 'email'), left(p_device, 120))
+  on conflict (endpoint) do update
+    set p256dh = excluded.p256dh, auth = excluded.auth, user_email = excluded.user_email, device = excluded.device;
+end;
+$$;
+
+create or replace function public.delete_push_subscription(p_endpoint text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  delete from public.push_subscriptions where endpoint = p_endpoint;
+end;
+$$;
+
+revoke all on function public.save_push_subscription(text, text, text, text) from public, anon;
+revoke all on function public.delete_push_subscription(text) from public, anon;
+grant execute on function public.save_push_subscription(text, text, text, text) to authenticated;
+grant execute on function public.delete_push_subscription(text) to authenticated;
+
+-- Live updates: the admin app listens for new enquiries (RLS still applies, so only admins receive them).
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'leads') then
+    alter publication supabase_realtime add table public.leads;
+  end if;
+end $$;

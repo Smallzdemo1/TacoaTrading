@@ -161,6 +161,37 @@ Deno.serve(async (req) => {
       emailWarning = 'The enquiry was saved, but the email notification could not be sent yet.';
     }
 
+    // Push alert to every admin device that turned on alerts in the admin app.
+    // Failures are logged only; they never affect the enquiry or the email.
+    const vapidPublic = Deno.env.get('VAPID_PUBLIC_KEY');
+    const vapidPrivate = Deno.env.get('VAPID_PRIVATE_KEY');
+    if (vapidPublic && vapidPrivate) {
+      try {
+        const webpush = (await import('npm:web-push@3.6.7')).default;
+        webpush.setVapidDetails(Deno.env.get('VAPID_SUBJECT') ?? `mailto:${businessEmail}`, vapidPublic, vapidPrivate);
+        const { data: subs } = await supabase.from('push_subscriptions').select('id, endpoint, p256dh, auth');
+        const payload = JSON.stringify({
+          title: `New enquiry: ${firstName} ${lastName}`,
+          body: [inquiryType, location, message.length > 140 ? message.slice(0, 140) + '…' : message].filter(Boolean).join(' · '),
+          url: 'admin.html#leads',
+          tag: `lead-${lead.id}`
+        });
+        await Promise.all((subs ?? []).map(async (s) => {
+          try {
+            await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, { TTL: 86400, urgency: 'high' });
+            await supabase.from('push_subscriptions').update({ last_used_at: new Date().toISOString() }).eq('id', s.id);
+          } catch (err) {
+            const status = (err as { statusCode?: number }).statusCode;
+            // 404/410: the device unsubscribed or the app was removed
+            if (status === 404 || status === 410) await supabase.from('push_subscriptions').delete().eq('id', s.id);
+            else console.error('Push failed', status, (err as Error).message);
+          }
+        }));
+      } catch (pushError) {
+        console.error('Push alerts failed', pushError);
+      }
+    }
+
     return new Response(
       JSON.stringify({
         ok: true,

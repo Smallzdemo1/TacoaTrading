@@ -1339,7 +1339,7 @@
         var sent = byLead[l.id] || [];
         var status = h('select', { 'aria-label': 'Status', onchange: function (e) {
           db.from('leads').update({ status: e.target.value }).eq('id', l.id).then(function (res) {
-            if (res.error) toast(res.error.message, 'error'); else toast('Status updated', 'ok');
+            if (res.error) toast(res.error.message, 'error'); else { toast('Status updated', 'ok'); refreshLeadBadge(); }
           });
         } }, ['new', 'contacted', 'won', 'lost'].map(function (s) {
           return h('option', { value: s, selected: s === l.status }, s);
@@ -2057,6 +2057,189 @@
     if (tab) { editing = null; showTab(tab); }
   });
 
+  // ----------------------------------------------------------- app & alerts
+  // Installable app (service worker scoped to /admin) and enquiry alerts:
+  // web push when the app is closed, live updates while it is open.
+
+  var installBtn = document.getElementById('install-app');
+  var alertsBtn = document.getElementById('alerts-btn');
+  var enquiriesTab = document.querySelector('#tabs button[data-tab="leads"]');
+  var swReg = null;
+  var installPrompt = null;
+  var leadChannel = null;
+
+  var isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('admin-sw.js', { scope: '/admin' }).then(function (reg) {
+      swReg = reg;
+      updateAlertsButton();
+    }).catch(function () { /* app still works without it */ });
+    navigator.serviceWorker.addEventListener('message', function (e) {
+      if (e.data && e.data.type === 'new-lead') refreshLeadBadge();
+    });
+  }
+
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    installPrompt = e;
+    installBtn.hidden = false;
+  });
+  window.addEventListener('appinstalled', function () { installPrompt = null; installBtn.hidden = true; toast('Tacoa Admin installed', 'ok'); });
+  // iPhone/iPad have no install prompt; explain the Share menu instead.
+  if (isIOS && !isStandalone) installBtn.hidden = false;
+
+  installBtn.addEventListener('click', function () {
+    if (installPrompt) {
+      installPrompt.prompt();
+      installPrompt.userChoice.then(function () { installPrompt = null; installBtn.hidden = true; });
+      return;
+    }
+    infoDialog('Install Tacoa Admin', [
+      'In Safari, tap the Share button (square with an arrow).',
+      'Choose "Add to Home Screen", then tap Add.',
+      'Open Tacoa Admin from your home screen and sign in, then tap "Turn on alerts".'
+    ]);
+  });
+
+  function infoDialog(title, lines) {
+    var dlg = h('dialog', { class: 'void-dialog' },
+      h('h3', { style: 'color:var(--primary-dark)' }, title),
+      h('ol', { class: 'void-details' }, lines.map(function (l) { return h('li', {}, l); })),
+      h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { dlg.close(); } }, 'OK')));
+    dlg.addEventListener('close', function () { dlg.remove(); });
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+
+  function b64ToBytes(s) {
+    var pad = '='.repeat((4 - s.length % 4) % 4);
+    var raw = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  function deviceName() {
+    var ua = navigator.userAgent;
+    var os = /android/i.test(ua) ? 'Android' : isIOS ? 'iPhone/iPad' : /windows/i.test(ua) ? 'Windows' : /mac/i.test(ua) ? 'Mac' : 'Device';
+    var br = /edg\//i.test(ua) ? 'Edge' : /chrome|crios/i.test(ua) ? 'Chrome' : /firefox|fxios/i.test(ua) ? 'Firefox' : /safari/i.test(ua) ? 'Safari' : 'Browser';
+    return os + ' \u00b7 ' + br + (isStandalone ? ' (app)' : '');
+  }
+
+  function currentSubscription() {
+    return swReg && swReg.pushManager ? swReg.pushManager.getSubscription() : Promise.resolve(null);
+  }
+
+  function updateAlertsButton() {
+    if (!pushSupported) {
+      // iOS only supports alerts once the app is on the home screen.
+      alertsBtn.hidden = !(isIOS && !isStandalone);
+      alertsBtn.textContent = 'Turn on alerts';
+      alertsBtn.dataset.state = 'ios-install';
+      return;
+    }
+    alertsBtn.hidden = false;
+    if (Notification.permission === 'denied') {
+      alertsBtn.textContent = 'Alerts blocked';
+      alertsBtn.dataset.state = 'denied';
+      return;
+    }
+    currentSubscription().then(function (sub) {
+      alertsBtn.textContent = sub ? '\uD83D\uDD14 Alerts on' : 'Turn on alerts';
+      alertsBtn.dataset.state = sub ? 'on' : 'off';
+    });
+  }
+
+  function enableAlerts() {
+    if (!swReg) return Promise.reject(new Error('The app is still loading. Try again in a moment.'));
+    return Notification.requestPermission().then(function (perm) {
+      if (perm !== 'granted') throw new Error('Alerts were not allowed. You can allow them in the browser\u2019s site settings.');
+      return swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(cfg.vapidPublicKey) });
+    }).then(function (sub) {
+      var j = sub.toJSON();
+      return db.rpc('save_push_subscription', { p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_device: deviceName() }).then(must);
+    });
+  }
+
+  function disableAlerts() {
+    return currentSubscription().then(function (sub) {
+      if (!sub) return;
+      var endpoint = sub.endpoint;
+      return sub.unsubscribe().then(function () { return db.rpc('delete_push_subscription', { p_endpoint: endpoint }); });
+    });
+  }
+
+  alertsBtn.addEventListener('click', function () {
+    var state = alertsBtn.dataset.state;
+    if (state === 'ios-install') {
+      infoDialog('Alerts on iPhone and iPad', [
+        'Apple only allows alerts from apps on the home screen.',
+        'In Safari, tap Share, then "Add to Home Screen".',
+        'Open Tacoa Admin from the home screen, sign in and tap "Turn on alerts".'
+      ]);
+      return;
+    }
+    if (state === 'denied') {
+      infoDialog('Alerts are blocked', [
+        'This browser was told not to show alerts for this site.',
+        'Open the site settings (padlock icon next to the address, or the app\u2019s settings) and allow Notifications.',
+        'Then come back and tap "Turn on alerts".'
+      ]);
+      return;
+    }
+    alertsBtn.disabled = true;
+    var action = state === 'on'
+      ? (window.confirm('Turn off enquiry alerts on this device?') ? disableAlerts().then(function () { toast('Alerts turned off on this device', 'ok'); }) : Promise.resolve())
+      : enableAlerts().then(function () { toast('Alerts on. You\u2019ll be notified of new enquiries on this device.', 'ok'); });
+    action.catch(function (err) { toast((err && err.message) || 'Could not change alerts.', 'error'); })
+      .then(function () { alertsBtn.disabled = false; updateAlertsButton(); });
+  });
+
+  // Count of enquiries still marked "new": shown on the Enquiries tab and the app icon.
+  function refreshLeadBadge() {
+    return db.from('leads').select('id', { count: 'exact', head: true }).eq('status', 'new').then(function (r) {
+      var n = r.error ? 0 : r.count || 0;
+      var old = enquiriesTab.querySelector('.tab-count');
+      if (old) old.remove();
+      if (n > 0) enquiriesTab.append(h('span', { class: 'tab-count' }, String(n)));
+      if (navigator.setAppBadge) (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(function () {});
+    });
+  }
+
+  function chime() {
+    try {
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      var ac = new Ctx();
+      [880, 1175].forEach(function (f, i) {
+        var o = ac.createOscillator(), g = ac.createGain();
+        o.frequency.value = f; o.connect(g); g.connect(ac.destination);
+        var t = ac.currentTime + i * 0.18;
+        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.2, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+        o.start(t); o.stop(t + 0.32);
+      });
+    } catch (e) { /* sound is optional */ }
+  }
+
+  function listenForLeads() {
+    if (leadChannel) return;
+    leadChannel = db.channel('admin-leads')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'leads' }, function (payload) {
+        var l = payload.new || {};
+        toast('New enquiry from ' + [l.first_name, l.last_name].filter(Boolean).join(' ') + (l.inquiry_type ? ' (' + l.inquiry_type + ')' : ''), 'ok');
+        chime();
+        refreshLeadBadge();
+        if (current === 'leads' && !replyingTo) showTab('leads');
+      })
+      .subscribe();
+  }
+
+  function stopListening() {
+    if (leadChannel) { db.removeChannel(leadChannel); leadChannel = null; }
+  }
+
   // -------------------------------------------------------------------- auth
 
   var loginError = document.getElementById('login-error');
@@ -2077,6 +2260,9 @@
       }
       loginView.hidden = true;
       appView.hidden = false;
+      updateAlertsButton();
+      listenForLeads();
+      refreshLeadBadge();
       return showTab(location.hash.slice(1) || 'overview');
     });
   }
@@ -2097,8 +2283,13 @@
     }).then(function () { btn.disabled = false; });
   });
 
+  // Signing out also turns off alerts on this device, so a shared or lost device stops showing enquiries.
   document.getElementById('logout').addEventListener('click', function () {
-    db.auth.signOut().then(function () { products = []; showLogin(''); });
+    stopListening();
+    disableAlerts().catch(function () {}).then(function () {
+      if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {});
+      return db.auth.signOut();
+    }).then(function () { products = []; showLogin(''); });
   });
 
   db.auth.getSession().then(function (res) {

@@ -295,6 +295,98 @@
     return cells;
   }
 
+  // ----------------------------------------------------------- history lists
+  // Sales, Purchases and Breakages & Loss share one filter bar and "Load more".
+  var PAGE = 50;
+  var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  var histState = {};
+
+  function hist(tab) {
+    return histState[tab] || (histState[tab] = { from: '', to: '', month: '', year: '', status: '', limit: PAGE });
+  }
+
+  // Applies the tab's date range, active/voided filter and page size.
+  function filteredHistory(query, s) {
+    var r = dayRange(s.from, s.to);
+    if (r.from) query = query.gte('created_at', r.from);
+    if (r.to) query = query.lt('created_at', r.to);
+    if (s.status === 'active') query = query.is('voided_at', null);
+    if (s.status === 'voided') query = query.not('voided_at', 'is', null);
+    return query.order('created_at', { ascending: false }).limit(s.limit);
+  }
+
+  // Strips characters that have meaning in PostgREST filter strings.
+  function searchText(q) { return String(q || '').replace(/[,()*%\\:"']/g, ' ').trim(); }
+
+  function productFilter() {
+    return h('select', {}, h('option', { value: '' }, 'All products'),
+      products.map(function (p) { return h('option', { value: p.id }, p.product_name); }));
+  }
+
+  // extra = [{ key, label, el }] for tab-specific filters (search, product, type...).
+  function historyFilters(tab, extra) {
+    var s = hist(tab);
+    var nowY = new Date().getFullYear();
+    var from = h('input', { type: 'date', value: s.from });
+    var to = h('input', { type: 'date', value: s.to });
+    var month = h('select', {}, h('option', { value: '' }, 'Any month'),
+      MONTHS.map(function (m, i) { return h('option', { value: String(i + 1) }, m); }));
+    var year = h('select', {}, h('option', { value: '' }, 'Any year'),
+      [0, 1, 2, 3, 4, 5].map(function (i) { return h('option', { value: String(nowY - i) }, String(nowY - i)); }));
+    var status = h('select', {},
+      h('option', { value: '' }, 'All'), h('option', { value: 'active' }, 'Active only'), h('option', { value: 'voided' }, 'Voided only'));
+    month.value = s.month; year.value = s.year; status.value = s.status;
+    extra = extra || [];
+    extra.forEach(function (x) { x.el.value = s[x.key] || ''; });
+
+    function apply(f, t, m, y) {
+      s.from = f || ''; s.to = t || ''; s.month = m || ''; s.year = y || '';
+      s.status = status.value;
+      extra.forEach(function (x) { s[x.key] = x.el.value.trim(); });
+      s.limit = PAGE;
+      showTab(tab);
+    }
+
+    // Month + year = that month; year alone = that year; month alone = that month this year.
+    function applyMonthYear() {
+      var m = parseInt(month.value, 10), y = parseInt(year.value, 10);
+      if (!m && !y) { apply('', '', '', ''); return; }
+      if (!y) y = nowY;
+      if (m) apply(isoDay(new Date(y, m - 1, 1)), isoDay(new Date(y, m, 0)), month.value, String(y));
+      else apply(isoDay(new Date(y, 0, 1)), isoDay(new Date(y, 11, 31)), '', String(y));
+    }
+    month.addEventListener('change', applyMonthYear);
+    year.addEventListener('change', applyMonthYear);
+
+    var now = new Date();
+    function preset(label, f, t) {
+      return h('button', { type: 'button', class: 'btn btn-small', onclick: function () { apply(f, t); } }, label);
+    }
+
+    return h('form', { class: 'range history-filter', onsubmit: function (e) { e.preventDefault(); apply(from.value, to.value); } },
+      field('From', from), field('To', to), field('Month', month), field('Year', year), field('Show', status),
+      extra.map(function (x) { return field(x.label, x.el); }),
+      h('button', { type: 'submit', class: 'btn btn-primary' }, 'Apply'),
+      h('div', { class: 'form-actions', style: 'margin:0' },
+        preset('This month', isoDay(new Date(now.getFullYear(), now.getMonth(), 1)), isoDay(now)),
+        preset('Last month', isoDay(new Date(now.getFullYear(), now.getMonth() - 1, 1)), isoDay(new Date(now.getFullYear(), now.getMonth(), 0))),
+        preset('This year', isoDay(new Date(now.getFullYear(), 0, 1)), isoDay(now)),
+        preset('All time', '', '')));
+  }
+
+  function historyFooter(tab, shown, total) {
+    var s = hist(tab);
+    if (total === null || total === undefined) total = shown;
+    if (!total) return null;
+    return h('div', { class: 'form-actions' },
+      h('span', { class: 'muted' }, 'Showing ' + shown + ' of ' + total),
+      total > shown ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+        var y = window.scrollY;
+        s.limit += PAGE;
+        showTab(tab).then(function () { window.scrollTo(0, y); });
+      } }, 'Load ' + Math.min(PAGE, total - shown) + ' more') : null);
+  }
+
   function dayRange(fromStr, toStr) {
     // Inclusive dates from the pickers -> [from, to) timestamps in local time.
     var from = null;
@@ -621,13 +713,23 @@
   }
 
   function renderSales() {
+    var hs = hist('sales');
+    var receiptsQuery = db.from('receipts')
+      .select('id, receipt_no, customer_name, total_amount, created_at, emailed_at, voided_at', { count: 'exact' });
+    var q = searchText(hs.q);
+    if (q) {
+      var num = q.replace(/^tac-?/i, '');
+      receiptsQuery = /^\d+$/.test(num)
+        ? receiptsQuery.or('receipt_no.eq.' + parseInt(num, 10) + ',customer_phone.ilike.%' + q + '%')
+        : receiptsQuery.or(['customer_name', 'customer_phone', 'customer_email'].map(function (c) { return c + '.ilike.%' + q + '%'; }).join(','));
+    }
     return Promise.all([
       loadProducts(),
-      db.from('receipts').select('id, receipt_no, customer_name, total_amount, created_at, emailed_at, voided_at')
-        .order('created_at', { ascending: false }).limit(50),
+      filteredHistory(receiptsQuery, hs),
       viewingReceipt ? fetchReceipt(viewingReceipt) : Promise.resolve(null)
     ]).then(function (res) {
       var history = must(res[1]);
+      var historyTotal = res[1].count;
       var open = res[2];
 
       var customer = h('input', { type: 'text', maxlength: 120, value: saleDraft.name });
@@ -697,7 +799,10 @@
         h('h2', {}, 'Sales'),
         open ? receiptCard(open) : null,
         card('New sale', form),
-        card('Recent receipts', table(['Receipt', 'Date', 'Customer', 'Total', '', ''], rows, [3]))
+        card('Receipts',
+          historyFilters('sales', [{ key: 'q', label: 'Search', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Receipt no., name, phone, email' }) }]),
+          table(['Receipt', 'Date', 'Customer', 'Total', '', ''], rows, [3]),
+          historyFooter('sales', history.length, historyTotal))
       );
     });
   }
@@ -705,11 +810,16 @@
   // --------------------------------------------------------------- purchases
 
   function renderPurchases() {
+    var hs = hist('purchases');
+    var purchasesQuery = db.from('purchases').select('*, inventory(product_name), ' + VOID_EMBED, { count: 'exact' });
+    if (hs.product) purchasesQuery = purchasesQuery.eq('product_id', hs.product);
+    if (searchText(hs.supplier)) purchasesQuery = purchasesQuery.ilike('supplier', '%' + searchText(hs.supplier) + '%');
     return Promise.all([
       loadProducts(),
-      db.from('purchases').select('*, inventory(product_name), ' + VOID_EMBED).order('created_at', { ascending: false }).limit(100)
+      filteredHistory(purchasesQuery, hs)
     ]).then(function (res) {
       var history = must(res[1]);
+      var historyTotal = res[1].count;
       var product = productSelect(true);
       var qty = numberInput({ min: '0.01', step: '0.01', value: '1' });
       var cost = numberInput({ min: '0', step: '0.01' });
@@ -734,7 +844,11 @@
       panel.replaceChildren(
         h('h2', {}, 'Purchases'),
         card('Receive stock', form),
-        card('Recent purchases', table(['Date', 'Product', 'Qty (sqm)', 'Cost / sqm', 'Total', 'Supplier', ''],
+        card('Purchase history',
+          historyFilters('purchases', [
+            { key: 'product', label: 'Product', el: productFilter() },
+            { key: 'supplier', label: 'Supplier', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Any supplier' }) }]),
+          table(['Date', 'Product', 'Qty (sqm)', 'Cost / sqm', 'Total', 'Supplier', ''],
           history.map(function (p) {
             var name = p.inventory ? p.inventory.product_name : '—';
             return voidedRow([fmtDate(p.created_at), name, qtyFmt(p.qty_bought),
@@ -750,7 +864,8 @@
                   params: { p_purchase_id: p.id }
                 });
               })], p);
-          }), [2, 3, 4])),
+          }), [2, 3, 4]),
+          historyFooter('purchases', history.length, historyTotal)),
         h('p', { class: 'hint' }, 'Entered something by mistake? Use Void. Records are never deleted; the reason is kept for audit.')
       );
     });
@@ -778,11 +893,16 @@
   };
 
   function renderAdjustments() {
+    var hs = hist('adjustments');
+    var adjQuery = db.from('stock_adjustments').select('*, inventory(product_name), ' + VOID_EMBED, { count: 'exact' });
+    if (hs.product) adjQuery = adjQuery.eq('product_id', hs.product);
+    if (hs.type) adjQuery = adjQuery.eq('adjustment_type', hs.type);
     return Promise.all([
       loadProducts(),
-      db.from('stock_adjustments').select('*, inventory(product_name), ' + VOID_EMBED).order('created_at', { ascending: false }).limit(100)
+      filteredHistory(adjQuery, hs)
     ]).then(function (res) {
       var history = must(res[1]);
+      var historyTotal = res[1].count;
       var product = productSelect(true);
       var type = h('select', { required: true }, Object.keys(ADJ_LABELS).map(function (k) { return h('option', { value: k }, ADJ_LABELS[k]); }));
       var qty = numberInput({ step: '0.01', value: '1' });
@@ -804,7 +924,12 @@
       panel.replaceChildren(
         h('h2', {}, 'Breakages & Loss'),
         card('Record a stock adjustment', form),
-        card('Recent adjustments', table(['Date', 'Product', 'Type', 'Qty (sqm)', 'Reason', ''],
+        card('Adjustment history',
+          historyFilters('adjustments', [
+            { key: 'product', label: 'Product', el: productFilter() },
+            { key: 'type', label: 'Type', el: h('select', {}, h('option', { value: '' }, 'All types'),
+              Object.keys(ADJ_LABELS).map(function (k) { return h('option', { value: k }, ADJ_LABELS[k]); })) }]),
+          table(['Date', 'Product', 'Type', 'Qty (sqm)', 'Reason', ''],
           history.map(function (a) {
             var name = a.inventory ? a.inventory.product_name : '—';
             var label = ADJ_LABELS[a.adjustment_type] || a.adjustment_type;
@@ -820,7 +945,8 @@
                   params: { p_adjustment_id: a.id }
                 });
               })], a);
-          }), [3])),
+          }), [3]),
+          historyFooter('adjustments', history.length, historyTotal)),
         h('p', { class: 'hint' }, 'Entered something by mistake? Use Void. Records are never deleted; the reason is kept for audit.')
       );
     });

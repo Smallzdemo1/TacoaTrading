@@ -120,6 +120,7 @@ tr.total td { font-weight: 700; border-top: 2px solid var(--primary-dark); }
 
 .range { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-bottom: 16px; }
 .range .field { min-width: 150px; }
+.history-filter { margin-bottom: 12px; }
 .msg-cell { max-width: 360px; white-space: pre-wrap; word-break: break-word; }
 
 /* Voids */

@@ -161,33 +161,6 @@ Deno.serve(async (req) => {
       emailWarning = 'The enquiry was saved, but the email notification could not be sent yet.';
     }
 
-    // Optional WhatsApp alert via CallMeBot (free, personal-use API). Off unless both secrets are set.
-    // A failure here never affects the enquiry or the email.
-    const waPhone = Deno.env.get('CALLMEBOT_PHONE');
-    const waKey = Deno.env.get('CALLMEBOT_APIKEY');
-    if (waPhone && waKey) {
-      try {
-        const short = message.length > 300 ? message.slice(0, 300) + '…' : message;
-        const waText = [
-          '*New Tacoa enquiry*',
-          `${firstName} ${lastName} - ${phone}`,
-          email ? `Email: ${email}` : '',
-          `Type: ${inquiryType}`,
-          location ? `Location: ${location}` : '',
-          '',
-          short,
-          '',
-          'Reply from the admin: https://www.tacoatrading.com/admin.html#leads'
-        ].filter((line, i, all) => line !== '' || (all[i - 1] ?? '') !== '').join('\n');
-        const url = 'https://api.callmebot.com/whatsapp.php?phone=' + encodeURIComponent(waPhone) +
-          '&text=' + encodeURIComponent(waText) + '&apikey=' + encodeURIComponent(waKey);
-        const waRes = await fetch(url, { signal: AbortSignal.timeout(8000) });
-        if (!waRes.ok) console.error('CallMeBot alert failed', waRes.status, await waRes.text().catch(() => ''));
-      } catch (waError) {
-        console.error('CallMeBot alert failed', waError);
-      }
-    }
-
     return new Response(
       JSON.stringify({
         ok: true,

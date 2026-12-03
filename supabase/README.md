@@ -75,6 +75,12 @@ Mistakes are fixed with **Void**, never by deleting. Purchases, sales receipts, 
 
 Open `admin.html` and sign in.
 
+**Careers.** `careers.html` lists open vacancies and shows each one at `careers.html?job=<id>` with an online application form (CV plus up to 5 more documents or photos; PDF, Word, JPG/PNG/WebP/HEIC, 5 MB each, 15 MB in total; large photos are shrunk in the browser first). Vacancies are written in the admin Careers tab, which can also fill the form from a pasted advert (Job Title:, Location:, About the Role, Key Responsibilities...). A vacancy is on the website while its status is Open and its closing date (Harare time) hasn't passed; Draft and Closed are hidden. Applications are sent to the `submit-application` function, which saves them in `job_applications`, stores the documents in the private `applications` storage bucket, emails them with the documents attached (to `CAREERS_EMAIL` if set, otherwise `BUSINESS_EMAIL`, using the same SMTP/Resend secrets) and sends a push alert to the admin app. In the Careers tab you can track each applicant's status, open their documents (one-hour signed links) and delete an application with its documents. A vacancy that has applications can only be closed, not deleted. After changing `admin.sql`, re-run it, then:
+
+```bash
+supabase functions deploy submit-application
+```
+
 **Admin app and alerts.** The admin is an installable app (`admin.webmanifest`, `admin-sw.js` scoped to `/admin`, icons in `assets/icons/`). Install it from the browser's install button (Android/Windows/Mac) or Safari's Share > Add to Home Screen (iPhone/iPad, iOS 16.4+). "Turn on alerts" stores the device's web-push subscription in `push_subscriptions`; `submit-quote` then sends a push to every device for each new enquiry (secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; the public key is also in `js/supabase-config.js`). While the admin is open, new enquiries also arrive live (Supabase Realtime on `leads`) with a sound, and the count of "new" enquiries shows on the Enquiries tab and app icon. Signing out turns alerts off on that device.
 
 ## 7) Useful tables for the business
@@ -87,5 +93,6 @@ Open `admin.html` and sign in.
 - `accounting_entries` — ledger-style accounting tracking
 - `voids` — audit log of voided purchases, receipts, adjustments and job payments (reason, who, when, snapshot)
 - `jobs`, `job_lines`, `job_materials`, `job_payments` — fabrication jobs, what the customer pays for, stock used, and payments received
+- `vacancies`, `job_applications` — careers page vacancies and the applications received (documents in the private `applications` storage bucket)
 
 This gives you a real starting point for customer enquiries, stock control, and basic accounting without building a full custom ERP immediately.

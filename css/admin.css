@@ -40,6 +40,7 @@ h3 { font-size: 1.05rem; }
   cursor: pointer;
 }
 .btn:disabled { opacity: .6; cursor: not-allowed; }
+a.btn { display: inline-block; text-decoration: none; }
 .btn-primary { background: var(--primary); color: var(--white); }
 .btn-primary:hover:not(:disabled) { background: var(--primary-dark); }
 .btn-ghost { background: transparent; color: var(--white); border: 1px solid rgba(255,255,255,.4); }

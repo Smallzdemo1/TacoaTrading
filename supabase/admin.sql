@@ -1322,3 +1322,132 @@ begin
     alter publication supabase_realtime add table public.leads;
   end if;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- Careers. Admins write vacancies; careers.html shows a vacancy while it is
+-- open and not past its closing date (Harare time). Applications are inserted
+-- only by the submit-application edge function (service role), which stores
+-- CVs and other documents in the private "applications" storage bucket.
+-- Section fields (responsibilities, qualifications...) hold one point per line.
+-- ---------------------------------------------------------------------------
+create table if not exists public.vacancies (
+  id uuid primary key default gen_random_uuid(),
+  title text not null check (char_length(title) between 3 and 150),
+  location text not null default 'Kwekwe, Zimbabwe',
+  job_type text not null default 'Full-time',
+  about text not null default '',
+  responsibilities text not null default '',
+  qualifications text not null default '',
+  competencies text not null default '',
+  benefits text not null default '',
+  how_to_apply text not null default '',
+  apply_email text,
+  apply_phone text,
+  closing_date date,
+  status text not null default 'draft' check (status in ('draft', 'open', 'closed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists idx_vacancies_status on public.vacancies(status, created_at desc);
+
+create or replace function public.touch_updated_at()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  new.updated_at := now();
+  return new;
+end;
+$$;
+drop trigger if exists vacancies_touch on public.vacancies;
+create trigger vacancies_touch before update on public.vacancies
+for each row execute function public.touch_updated_at();
+
+create table if not exists public.job_applications (
+  id uuid primary key default gen_random_uuid(),
+  -- a vacancy with applications can't be deleted, only closed
+  vacancy_id uuid not null references public.vacancies(id) on delete restrict,
+  vacancy_title text not null,
+  full_name text not null,
+  phone text not null,
+  email text,
+  location text,
+  experience text,
+  message text,
+  -- [{ "path": "<id>/1-cv.pdf", "name": "cv.pdf", "size": 12345, "type": "application/pdf", "kind": "cv" }]
+  files jsonb not null default '[]'::jsonb,
+  status text not null default 'new' check (status in ('new', 'shortlisted', 'interviewed', 'hired', 'rejected')),
+  created_at timestamptz not null default now()
+);
+create index if not exists idx_job_applications_created on public.job_applications(created_at desc);
+create index if not exists idx_job_applications_vacancy on public.job_applications(vacancy_id);
+
+alter table public.vacancies enable row level security;
+alter table public.job_applications enable row level security;
+
+drop policy if exists "Public reads open vacancies" on public.vacancies;
+drop policy if exists "Admins read vacancies" on public.vacancies;
+drop policy if exists "Admins insert vacancies" on public.vacancies;
+drop policy if exists "Admins update vacancies" on public.vacancies;
+drop policy if exists "Admins delete vacancies" on public.vacancies;
+create policy "Public reads open vacancies" on public.vacancies for select to anon, authenticated
+  using (status = 'open' and (closing_date is null or closing_date >= (now() at time zone 'Africa/Harare')::date));
+create policy "Admins read vacancies" on public.vacancies for select to authenticated using (public.is_admin());
+create policy "Admins insert vacancies" on public.vacancies for insert to authenticated with check (public.is_admin());
+create policy "Admins update vacancies" on public.vacancies for update to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy "Admins delete vacancies" on public.vacancies for delete to authenticated using (public.is_admin());
+
+drop policy if exists "Admins read applications" on public.job_applications;
+drop policy if exists "Admins update applications" on public.job_applications;
+drop policy if exists "Admins delete applications" on public.job_applications;
+create policy "Admins read applications" on public.job_applications for select to authenticated using (public.is_admin());
+create policy "Admins update applications" on public.job_applications for update to authenticated using (public.is_admin()) with check (public.is_admin());
+create policy "Admins delete applications" on public.job_applications for delete to authenticated using (public.is_admin());
+
+-- Only the status of an application can change; what the applicant sent is kept as sent.
+create or replace function public.job_application_guard()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if (new.vacancy_id, new.vacancy_title, new.full_name, new.phone, new.email, new.location,
+      new.experience, new.message, new.files, new.created_at)
+     is distinct from
+     (old.vacancy_id, old.vacancy_title, old.full_name, old.phone, old.email, old.location,
+      old.experience, old.message, old.files, old.created_at) then
+    raise exception 'Only the status of an application can be changed';
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists job_applications_guard on public.job_applications;
+create trigger job_applications_guard before update on public.job_applications
+for each row execute function public.job_application_guard();
+
+-- Private bucket for CVs, certificates and project photos (5 MB per file).
+-- Uploads come only from the edge function; admins can read (signed links) and delete.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('applications', 'applications', false, 5242880, array[
+  'application/pdf', 'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'])
+on conflict (id) do update
+  set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Admins read application files" on storage.objects;
+drop policy if exists "Admins delete application files" on storage.objects;
+create policy "Admins read application files" on storage.objects for select to authenticated
+  using (bucket_id = 'applications' and public.is_admin());
+create policy "Admins delete application files" on storage.objects for delete to authenticated
+  using (bucket_id = 'applications' and public.is_admin());
+
+-- Live updates for new applications in the admin app (RLS still applies).
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'job_applications') then
+    alter publication supabase_realtime add table public.job_applications;
+  end if;
+end $$;

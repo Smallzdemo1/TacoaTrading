@@ -2033,6 +2033,306 @@
     });
   }
 
+  // ----------------------------------------------------------------- careers
+  // Vacancies show on careers.html while open and not past their closing date.
+  // Applications arrive through the submit-application function; their documents
+  // are in the private "applications" bucket and open through short-lived links.
+
+  var JOB_TYPES = ['Full-time', 'Part-time', 'Contract', 'Temporary', 'Internship', 'Apprenticeship'];
+  var VACANCY_LISTS = [
+    { key: 'responsibilities', label: 'Key responsibilities' },
+    { key: 'qualifications', label: 'Required qualifications & experience' },
+    { key: 'competencies', label: 'Key competencies' },
+    { key: 'benefits', label: 'What we offer' }
+  ];
+  var APP_STATUSES = ['new', 'shortlisted', 'interviewed', 'hired', 'rejected'];
+  var editingVacancy = null; // null = lists, 'new', or the vacancy row being edited
+  var careersFilter = { vacancy: '', status: '' };
+
+  // Strips bullets pasted from Word/WhatsApp ("", "•", "-", "*"...).
+  function cleanAdvertLine(s) {
+    return String(s).replace(/^[\s\u2022\u25CF\u25AA\u25E6\u2023\u2043\u00B7\uF0B7\uF0A7\uF0D8\uF076*\-–—>]+/, '').trim();
+  }
+
+  // "31 December 2026", "December 31, 2026", "31/12/2026" or "2026-12-31" -> "2026-12-31"
+  function parseAdvertDate(s) {
+    var t = String(s || '').trim(), m, y, mo, d;
+    var names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+    if ((m = t.match(/(\d{4})-(\d{1,2})-(\d{1,2})/))) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else if ((m = t.match(/(\d{1,2})[\/.](\d{1,2})[\/.](\d{4})/))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+    else if ((m = t.match(/(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)\.?,?\s+(\d{4})/i))) { d = +m[1]; mo = names.indexOf(m[2].slice(0, 3).toLowerCase()) + 1; y = +m[3]; }
+    else if ((m = t.match(/([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/i))) { mo = names.indexOf(m[1].slice(0, 3).toLowerCase()) + 1; d = +m[2]; y = +m[3]; }
+    if (!y || !mo || !d) return '';
+    var date = new Date(y, mo - 1, d);
+    return date.getMonth() === mo - 1 && date.getDate() === d ? isoDay(date) : '';
+  }
+
+  // Turns a job advert pasted from Word or WhatsApp into vacancy fields.
+  function parseAdvert(text) {
+    var out = { about: [], responsibilities: [], qualifications: [], competencies: [], benefits: [], how_to_apply: [] };
+    var HEADINGS = [
+      [/^(about (the )?(role|job|position|opportunity)|job (summary|description|purpose)|overview)$/i, 'about'],
+      [/^((key|main|your) )?(responsibilities|duties)( (and|&) [\w ]+)?$/i, 'responsibilities'],
+      [/^((required|minimum|essential) )?(qualifications|requirements)( (and|&) [\w ]+)?$/i, 'qualifications'],
+      [/^((key|core) )?(competencies|skills)( (and|&) [\w ]+)?$/i, 'competencies'],
+      [/^(what we offer|benefits|we offer|remuneration( (and|&) benefits)?)$/i, 'benefits'],
+      [/^how to apply$/i, 'how_to_apply']
+    ];
+    var section = 'about';
+    String(text || '').split(/\r?\n/).forEach(function (raw) {
+      var line = cleanAdvertLine(raw);
+      if (!line) return;
+      var heading = line.replace(/\s*:$/, '');
+      for (var i = 0; i < HEADINGS.length; i++) {
+        if (HEADINGS[i][0].test(heading)) { section = HEADINGS[i][1]; return; }
+      }
+      var meta = line.match(/^(job title|position|location|job type|employment type|company|(?:application )?deadline|closing date|e-?mail|whatsapp[^:]{0,20}|phone[^:]{0,20}|contact (?:number|details)|tel)\s*:\s*(.*)$/i);
+      if (!meta) { out[section].push(line); return; }
+      var key = meta[1].toLowerCase();
+      var val = meta[2].trim();
+      if (/^\[.*\]?$/.test(val)) val = ''; // placeholders like "[Insert Date]"
+      if (key === 'job title' || key === 'position') { if (val) out.title = val; }
+      else if (key === 'location') { if (val) out.location = val; }
+      else if (/type/.test(key)) { if (val) out.job_type = val; }
+      else if (/deadline|closing/.test(key)) { out.closing_date = parseAdvertDate(val); if (val && !out.closing_date) out.badDate = val; }
+      else if (/mail/.test(key)) { var em = val.match(/[^\s@]+@[^\s@]+\.[^\s@]+/); if (em) out.apply_email = em[0]; }
+      else if (key !== 'company' && val.replace(/\D/g, '').length >= 7) out.apply_phone = val;
+    });
+    // "Full-time" written as "Full Time" or "full time" still matches the list.
+    if (out.job_type) {
+      var norm = out.job_type.toLowerCase().replace(/[\s-]+/g, '');
+      JOB_TYPES.forEach(function (t) { if (t.toLowerCase().replace(/-/g, '') === norm) out.job_type = t; });
+    }
+    ['about', 'how_to_apply'].concat(VACANCY_LISTS.map(function (l) { return l.key; })).forEach(function (k) { out[k] = out[k].join('\n'); });
+    return out;
+  }
+
+  function vacancyLive(v) { return v.status === 'open' && (!v.closing_date || v.closing_date >= isoDay(new Date())); }
+  function vacancyBadge(v) {
+    var nowrap = 'white-space:nowrap';
+    if (v.status === 'open' && !vacancyLive(v)) return h('span', { class: 'badge warn', style: nowrap }, 'Closing date passed');
+    if (v.status === 'open') return h('span', { class: 'badge', style: nowrap }, 'Open \u00b7 on website');
+    return h('span', { class: 'badge ' + (v.status === 'draft' ? 'warn' : 'bad'), style: nowrap }, v.status === 'draft' ? 'Draft' : 'Closed');
+  }
+  function vacancyUrl(v) { return new URL('careers.html?job=' + v.id, location.href).href; }
+  function dayText(d) { return d ? new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { dateStyle: 'medium' }) : 'Open until filled'; }
+
+  function vacancyForm(v) {
+    var d = v || { title: '', location: 'Kwekwe, Zimbabwe', job_type: 'Full-time', about: '', responsibilities: '', qualifications: '',
+      competencies: '', benefits: '', how_to_apply: '', apply_email: '', apply_phone: '', closing_date: '', status: 'open' };
+    var inputs = {
+      title: h('input', { type: 'text', required: true, minlength: 3, maxlength: 150, value: d.title, placeholder: 'e.g. Aluminium Fabricator & Installer (Windows & Doors)' }),
+      location: h('input', { type: 'text', required: true, maxlength: 120, value: d.location }),
+      job_type: h('select', {}, JOB_TYPES.concat(JOB_TYPES.indexOf(d.job_type) === -1 ? [d.job_type] : []).map(function (t) {
+        return h('option', { value: t, selected: t === d.job_type }, t);
+      })),
+      closing_date: h('input', { type: 'date', value: d.closing_date || '' }),
+      status: h('select', {},
+        h('option', { value: 'open', selected: d.status === 'open' }, 'Open \u2014 show on website'),
+        h('option', { value: 'draft', selected: d.status === 'draft' }, 'Draft \u2014 hidden'),
+        h('option', { value: 'closed', selected: d.status === 'closed' }, 'Closed \u2014 hidden')),
+      about: h('textarea', { rows: 4, maxlength: 5000, value: d.about, placeholder: 'A short description of the role and the ideal candidate.' }),
+      how_to_apply: h('textarea', { rows: 3, maxlength: 2000, value: d.how_to_apply, placeholder: 'Optional, e.g. Interested candidates should submit their CV, copies of trade qualifications and photos of recent projects to:' }),
+      apply_email: h('input', { type: 'email', maxlength: 200, value: d.apply_email || '', placeholder: 'info@tacoatrading.com' }),
+      apply_phone: h('input', { type: 'text', maxlength: 40, value: d.apply_phone || '', placeholder: '+263 78 878 7922' })
+    };
+    VACANCY_LISTS.forEach(function (l) {
+      inputs[l.key] = h('textarea', { rows: 6, maxlength: 5000, value: d[l.key], placeholder: 'One point per line' });
+    });
+
+    var paste = h('textarea', { rows: 8, placeholder: 'Paste the whole advert here (Job Title:, Location:, About the Role, Key Responsibilities, How to Apply...)' });
+    var pasteBox = h('details', { class: 'filter-box', open: !v },
+      h('summary', {}, 'Paste a full job advert to fill in the form'),
+      paste,
+      h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+        if (!paste.value.trim()) { toast('Paste the advert text first.', 'error'); return; }
+        var p = parseAdvert(paste.value);
+        ['title', 'location', 'job_type', 'closing_date', 'apply_email', 'apply_phone', 'about', 'how_to_apply'].concat(VACANCY_LISTS.map(function (l) { return l.key; }))
+          .forEach(function (k) {
+            if (!p[k]) return;
+            if (k === 'job_type' && JOB_TYPES.indexOf(p[k]) === -1) inputs.job_type.append(h('option', { value: p[k] }, p[k]));
+            inputs[k].value = p[k];
+          });
+        pasteBox.open = false;
+        toast(p.badDate ? 'Form filled. The deadline "' + p.badDate + '" wasn\u2019t understood, so pick the closing date yourself.'
+          : 'Form filled from the advert. Check each field, then save.', p.badDate ? 'error' : 'ok');
+        inputs.title.focus();
+      } }, 'Fill in the form')));
+
+    var form = h('form', { onsubmit: submitHandler(function () {
+      var row = {};
+      Object.keys(inputs).forEach(function (k) { row[k] = inputs[k].value.trim(); });
+      row.closing_date = row.closing_date || null;
+      row.apply_email = row.apply_email || null;
+      row.apply_phone = row.apply_phone || null;
+      var q = v ? db.from('vacancies').update(row).eq('id', v.id) : db.from('vacancies').insert([row]);
+      return q.then(must).then(function () { editingVacancy = null; window.scrollTo(0, 0); });
+    }, v ? 'Vacancy saved' : 'Vacancy created') },
+      h('div', { class: 'form-grid' },
+        field('Job title', inputs.title), field('Location', inputs.location), field('Job type', inputs.job_type),
+        field('Closing date (leave empty: open until filled)', inputs.closing_date), field('Status', inputs.status)),
+      field('About the role', inputs.about),
+      VACANCY_LISTS.map(function (l) { return field(l.label + ' (one per line)', inputs[l.key]); }),
+      field('How to apply (optional)', inputs.how_to_apply),
+      h('div', { class: 'form-grid' },
+        field('Application email (empty: info@tacoatrading.com)', inputs.apply_email),
+        field('WhatsApp / enquiries number (empty: +263 78 878 7922)', inputs.apply_phone)),
+      h('p', { class: 'hint' }, 'Applicants can apply online with their CV and documents, or by email/WhatsApp. A line like "Certification: Journeyman Card" shows "Certification:" in bold. Bullets pasted from Word are removed automatically.'),
+      h('div', { class: 'form-actions' },
+        h('button', { type: 'submit', class: 'btn btn-primary' }, v ? 'Save changes' : 'Create vacancy'),
+        h('button', { type: 'button', class: 'btn btn-small', onclick: function () { editingVacancy = null; showTab('careers'); } }, 'Cancel'),
+        v && vacancyLive(v) ? h('a', { class: 'btn btn-small', href: vacancyUrl(v), target: '_blank', rel: 'noopener' }, 'View on website') : null));
+
+    var kids = [h('h2', {}, v ? 'Edit vacancy' : 'New vacancy'), card('', pasteBox, form)];
+    panel.replaceChildren.apply(panel, kids);
+    return Promise.resolve();
+  }
+
+  function setVacancyStatus(v, status) {
+    return db.from('vacancies').update({ status: status }).eq('id', v.id).then(must).then(function () {
+      toast(status === 'open' ? 'Vacancy is now on the website' : 'Vacancy closed and hidden from the website', 'ok');
+      return showTab('careers');
+    }).catch(function (err) { toast(err.message, 'error'); });
+  }
+
+  function deleteApplication(a) {
+    if (!window.confirm('Delete the application from ' + a.full_name + ' and all their documents? This cannot be undone.')) return;
+    var paths = (a.files || []).map(function (f) { return f.path; });
+    (paths.length ? db.storage.from('applications').remove(paths).then(must) : Promise.resolve())
+      .then(function () { return db.from('job_applications').delete().eq('id', a.id).then(must); })
+      .then(function () { toast('Application deleted', 'ok'); refreshLeadBadge(); return showTab('careers'); })
+      .catch(function (err) { toast(err.message || 'Could not delete the application.', 'error'); });
+  }
+
+  function renderCareers() {
+    if (editingVacancy) return vacancyForm(editingVacancy === 'new' ? null : editingVacancy);
+    var s = hist('careers');
+    var appsQuery = db.from('job_applications').select('*', { count: 'exact' });
+    if (careersFilter.vacancy) appsQuery = appsQuery.eq('vacancy_id', careersFilter.vacancy);
+    if (careersFilter.status) appsQuery = appsQuery.eq('status', careersFilter.status);
+
+    return Promise.all([
+      db.from('vacancies').select('*').order('created_at', { ascending: false }),
+      db.from('job_applications').select('vacancy_id, status'),
+      appsQuery.order('created_at', { ascending: false }).limit(s.limit)
+    ]).then(function (res) {
+      var vacancies = must(res[0]);
+      var counts = {};
+      must(res[1]).forEach(function (a) {
+        var c = counts[a.vacancy_id] = counts[a.vacancy_id] || { total: 0, fresh: 0 };
+        c.total++; if (a.status === 'new') c.fresh++;
+      });
+      var apps = must(res[2]);
+      var total = res[2].count;
+      var paths = [];
+      apps.forEach(function (a) { (a.files || []).forEach(function (f) { paths.push(f.path); }); });
+      var signing = paths.length
+        ? db.storage.from('applications').createSignedUrls(paths, 3600).then(function (r) { return r.error ? [] : r.data; })
+        : Promise.resolve([]);
+      return signing.then(function (signed) {
+        var urls = {};
+        signed.forEach(function (x) { if (x.signedUrl) urls[x.path] = x.signedUrl; });
+        drawCareers(vacancies, counts, apps, total, urls);
+      });
+    });
+  }
+
+  function drawCareers(vacancies, counts, apps, total, urls) {
+    var vacancyRows = vacancies.map(function (v) {
+      var c = counts[v.id] || { total: 0, fresh: 0 };
+      var live = vacancyLive(v);
+      return [
+        h('div', {}, h('strong', {}, v.title), h('div', { class: 'muted' }, v.location + ' \u00b7 ' + v.job_type)),
+        vacancyBadge(v),
+        dayText(v.closing_date),
+        c.total
+          ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+              careersFilter.vacancy = v.id; careersFilter.status = ''; hist('careers').limit = PAGE; showTab('careers').then(function () {
+                var target = document.getElementById('applications');
+                if (target) target.scrollIntoView({ behavior: 'smooth' });
+              });
+            } }, c.total + (c.fresh ? ' (' + c.fresh + ' new)' : ''))
+          : h('span', { class: 'muted' }, 'None yet'),
+        h('div', { class: 'form-actions', style: 'margin:0' },
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () { editingVacancy = v; showTab('careers'); window.scrollTo(0, 0); } }, 'Edit'),
+          v.status === 'open'
+            ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+                if (window.confirm('Close "' + v.title + '"? It will be hidden from the website and stop taking applications.')) setVacancyStatus(v, 'closed');
+              } }, 'Close')
+            : h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+                if (v.closing_date && v.closing_date < isoDay(new Date())) { toast('The closing date has passed. Edit the vacancy and set a new closing date first.', 'error'); return; }
+                setVacancyStatus(v, 'open');
+              } }, 'Publish'),
+          live ? h('a', { class: 'btn btn-small', href: vacancyUrl(v), target: '_blank', rel: 'noopener' }, 'View') : null,
+          live ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+            var text = 'We are hiring: ' + v.title + ' (' + v.location + '). Details and how to apply: ' + vacancyUrl(v);
+            window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener');
+          } }, 'Share on WhatsApp') : null,
+          !c.total ? h('button', { type: 'button', class: 'btn btn-small btn-danger-outline', onclick: function () {
+            if (!window.confirm('Delete "' + v.title + '"? This cannot be undone.')) return;
+            db.from('vacancies').delete().eq('id', v.id).then(must)
+              .then(function () { toast('Vacancy deleted', 'ok'); return showTab('careers'); })
+              .catch(function (err) { toast(err.message, 'error'); });
+          } }, 'Delete') : null)
+      ];
+    });
+
+    var vacancyFilter = h('select', { onchange: function (e) { careersFilter.vacancy = e.target.value; hist('careers').limit = PAGE; showTab('careers'); } },
+      h('option', { value: '' }, 'All positions'),
+      vacancies.map(function (v) { return h('option', { value: v.id, selected: v.id === careersFilter.vacancy }, v.title); }));
+    var statusFilter = h('select', { onchange: function (e) { careersFilter.status = e.target.value; hist('careers').limit = PAGE; showTab('careers'); } },
+      h('option', { value: '' }, 'Any status'),
+      APP_STATUSES.map(function (st) { return h('option', { value: st, selected: st === careersFilter.status }, st); }));
+
+    var appRows = apps.map(function (a) {
+      var phone = String(a.phone || '').replace(/[^\d+]/g, '');
+      var status = h('select', { 'aria-label': 'Status', onchange: function (e) {
+        db.from('job_applications').update({ status: e.target.value }).eq('id', a.id).then(function (r) {
+          if (r.error) toast(r.error.message, 'error'); else { toast('Status updated', 'ok'); refreshLeadBadge(); }
+        });
+      } }, APP_STATUSES.map(function (st) { return h('option', { value: st, selected: st === a.status }, st); }));
+      return [
+        fmtDate(a.created_at),
+        h('div', {}, h('strong', {}, a.full_name),
+          a.location ? h('div', { class: 'muted' }, a.location) : null,
+          a.experience ? h('div', { class: 'muted' }, a.experience + ' experience') : null),
+        h('div', {},
+          phone ? h('a', { href: 'tel:' + phone }, a.phone) : a.phone,
+          h('div', {}, h('a', { href: 'https://wa.me/' + waNumber(a.phone) + '?text=' + encodeURIComponent('Hi ' + firstName(a.full_name) + ', this is Tacoa General Trading about your application for ' + a.vacancy_title + '.'), target: '_blank', rel: 'noopener' }, 'WhatsApp')),
+          a.email ? h('div', {}, h('a', { href: 'mailto:' + a.email + '?subject=' + encodeURIComponent('Your application: ' + a.vacancy_title) }, a.email)) : null),
+        a.vacancy_title,
+        a.message ? h('div', { class: 'msg-cell' }, a.message) : h('span', { class: 'muted' }, '\u2014'),
+        h('div', {}, (a.files || []).map(function (f) {
+          var label = (f.kind === 'cv' ? 'CV: ' : '') + f.name;
+          return h('div', {}, urls[f.path]
+            ? h('a', { href: urls[f.path], target: '_blank', rel: 'noopener' }, label)
+            : h('span', { class: 'muted' }, label + ' (unavailable)'));
+        })),
+        status,
+        h('button', { type: 'button', class: 'btn btn-small btn-danger-outline', onclick: function () { deleteApplication(a); } }, 'Delete')
+      ];
+    });
+
+    var filtered = careersFilter.vacancy || careersFilter.status;
+    panel.replaceChildren(
+      h('h2', {}, 'Careers'),
+      card('Vacancies',
+        h('div', { class: 'form-actions', style: 'margin:0 0 12px' },
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { editingVacancy = 'new'; showTab('careers'); } }, 'New vacancy'),
+          h('a', { class: 'btn btn-small', href: 'careers.html', target: '_blank', rel: 'noopener' }, 'Open careers page')),
+        table(['Position', 'Status', 'Closes', 'Applications', ''], vacancyRows)),
+      h('section', { class: 'card', id: 'applications' },
+        h('h3', {}, 'Applications'),
+        h('div', { class: 'range' }, field('Position', vacancyFilter), field('Status', statusFilter),
+          filtered ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+            careersFilter = { vacancy: '', status: '' }; hist('careers').limit = PAGE; showTab('careers');
+          } }, 'Show all') : null),
+        table(['Received', 'Applicant', 'Contact', 'Position', 'Message', 'Documents', 'Status', ''], appRows),
+        historyFooter('careers', apps.length, total),
+        apps.length ? h('p', { class: 'hint' }, 'Document links work for one hour; reopen this tab for fresh links. Each application is also emailed to you with its documents attached.') : null)
+    );
+  }
+
   // ----------------------------------------------------------------- routing
 
   var TABS = {
@@ -2044,7 +2344,8 @@
     purchases: renderPurchases,
     adjustments: renderAdjustments,
     accounting: renderAccounting,
-    leads: renderLeads
+    leads: renderLeads,
+    careers: renderCareers
   };
 
   function showTab(name) {
@@ -2064,7 +2365,7 @@
 
   document.getElementById('tabs').addEventListener('click', function (e) {
     var tab = e.target.getAttribute && e.target.getAttribute('data-tab');
-    if (tab) { editing = null; showTab(tab); }
+    if (tab) { editing = null; editingVacancy = null; showTab(tab); }
   });
 
   // ----------------------------------------------------------- app & alerts
@@ -2074,6 +2375,7 @@
   var installBtn = document.getElementById('install-app');
   var alertsBtn = document.getElementById('alerts-btn');
   var enquiriesTab = document.querySelector('#tabs button[data-tab="leads"]');
+  var careersTab = document.querySelector('#tabs button[data-tab="careers"]');
   var swReg = null;
   var installPrompt = null;
   var leadChannel = null;
@@ -2208,14 +2510,21 @@
       .then(function () { alertsBtn.disabled = false; updateAlertsButton(); });
   });
 
-  // Count of enquiries still marked "new": shown on the Enquiries tab and the app icon.
+  // Counts of enquiries and job applications still marked "new": shown on their tabs and the app icon.
   function refreshLeadBadge() {
-    return db.from('leads').select('id', { count: 'exact', head: true }).eq('status', 'new').then(function (r) {
-      var n = r.error ? 0 : r.count || 0;
-      var old = enquiriesTab.querySelector('.tab-count');
+    function count(table) {
+      return db.from(table).select('id', { count: 'exact', head: true }).eq('status', 'new').then(function (r) { return r.error ? 0 : r.count || 0; });
+    }
+    function show(tab, n) {
+      var old = tab.querySelector('.tab-count');
       if (old) old.remove();
-      if (n > 0) enquiriesTab.append(h('span', { class: 'tab-count' }, String(n)));
-      if (navigator.setAppBadge) (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(function () {});
+      if (n > 0) tab.append(h('span', { class: 'tab-count' }, String(n)));
+    }
+    return Promise.all([count('leads'), count('job_applications')]).then(function (n) {
+      show(enquiriesTab, n[0]);
+      show(careersTab, n[1]);
+      var all = n[0] + n[1];
+      if (navigator.setAppBadge) (all > 0 ? navigator.setAppBadge(all) : navigator.clearAppBadge()).catch(function () {});
     });
   }
 
@@ -2242,6 +2551,13 @@
         chime();
         refreshLeadBadge();
         if (current === 'leads' && !replyingTo) showTab('leads');
+      })
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'job_applications' }, function (payload) {
+        var a = payload.new || {};
+        toast('New job application from ' + (a.full_name || 'an applicant') + (a.vacancy_title ? ' (' + a.vacancy_title + ')' : ''), 'ok');
+        chime();
+        refreshLeadBadge();
+        if (current === 'careers' && !editingVacancy) showTab('careers');
       })
       .subscribe();
   }

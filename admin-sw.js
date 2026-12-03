@@ -2,8 +2,8 @@
    Registered with scope "/admin", so it never touches the public website. */
 'use strict';
 
-var CACHE = 'tacoa-admin-v1';
-var SHELL = ['/admin.html', '/css/admin.css', '/js/admin.js', '/js/supabase-config.js',
+var CACHE = 'tacoa-admin-v2';
+var SHELL = ['/admin.html', '/admin-guide.html', '/css/admin.css', '/js/admin.js', '/js/admin-help.js', '/js/supabase-config.js',
   '/assets/icons/icon-192.png', '/assets/logo/favicon.svg'];
 
 self.addEventListener('install', function (e) {

@@ -160,6 +160,19 @@ tr.voided td:not(:last-child) { text-decoration: line-through; }
 }
 .filter-box[open] > summary { margin-bottom: 8px; }
 
+/* In-app help */
+.help-box {
+  background: #fffaf0; border: 1px solid #f3dcae; border-radius: var(--radius);
+  padding: 10px 16px; margin-bottom: 20px;
+}
+.help-box > summary { cursor: pointer; font-weight: 600; color: #8a5a00; padding: 4px 0; }
+.help-box > summary::before { content: '?'; display: inline-grid; place-items: center; width: 20px; height: 20px; margin-right: 8px; border-radius: 50%; background: var(--accent); color: #1d1300; font-size: .8rem; }
+.help-box[open] > summary { margin-bottom: 6px; }
+.help-box p { margin: 6px 0; }
+.help-task h4 { margin: 14px 0 4px; font-size: .95rem; color: var(--primary-dark); }
+.help-task ol, .help-task ul { margin: 0; padding-left: 22px; }
+.help-task li { margin: 3px 0; }
+
 @media (max-width: 640px) {
   /* Slim sticky header; tabs become one swipeable row */
   .topbar { position: sticky; top: 0; z-index: 40; padding: max(8px, env(safe-area-inset-top)) 12px 0; gap: 8px; }

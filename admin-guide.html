@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Admin training guide — Tacoa General Trading</title>
+  <link rel="stylesheet" href="css/admin.css" />
+  <link rel="icon" type="image/svg+xml" href="assets/logo/favicon.svg?v=2" />
+  <style>
+    .guide { max-width: 860px; margin: 0 auto; padding: 24px 20px 60px; }
+    .guide header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+    .guide h1 { color: var(--primary-dark); margin: 0 0 4px; }
+    .guide h2 { color: var(--primary-dark); border-bottom: 2px solid var(--border); padding-bottom: 6px; }
+    .guide .card { break-inside: avoid-page; }
+    .toc ol { columns: 2; margin: 0; padding-left: 22px; }
+    .toc a { color: var(--primary-dark); }
+    .checklist { list-style: none; padding: 0; margin: 0; }
+    .checklist li { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+    .checklist li::before { content: ''; flex: 0 0 18px; height: 18px; border: 2px solid var(--primary-dark); border-radius: 4px; margin-top: 2px; }
+    .sign { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 28px; }
+    .sign div { border-top: 1px solid var(--text); padding-top: 4px; color: var(--muted); font-size: .85rem; }
+    @media (max-width: 640px) { .toc ol { columns: 1; } }
+    @media print {
+      body { background: #fff; font-size: 12pt; }
+      .no-print { display: none !important; }
+      .guide { padding: 0; max-width: none; }
+      .card { border: 0; padding: 0; margin-bottom: 18px; }
+      #practice { break-before: page; }
+      a { color: inherit; text-decoration: none; }
+    }
+  </style>
+</head>
+<body>
+  <main class="guide">
+    <header>
+      <div>
+        <h1>Tacoa Admin training guide</h1>
+        <p class="muted" style="margin:0">Step-by-step instructions for every part of the admin area.</p>
+      </div>
+      <div class="form-actions no-print" style="margin:0">
+        <button type="button" class="btn btn-primary" onclick="window.print()">Print / save as PDF</button>
+        <a class="btn btn-small" href="admin.html">Open admin</a>
+      </div>
+    </header>
+    <nav class="card toc"><h3>Contents</h3><ol id="toc"></ol></nav>
+    <div id="sections"></div>
+  </main>
+
+  <script src="js/admin-help.js"></script>
+  <script>
+    (function () {
+      'use strict';
+      function h(tag, attrs) {
+        var el = document.createElement(tag);
+        Object.keys(attrs || {}).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+        Array.prototype.slice.call(arguments, 2).forEach(function add(kid) {
+          if (Array.isArray(kid)) { kid.forEach(add); return; }
+          if (kid === null || kid === undefined) return;
+          el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+        });
+        return el;
+      }
+      function rich(text) {
+        return String(text).split('**').map(function (part, i) { return i % 2 ? h('strong', {}, part) : part; });
+      }
+      function list(tag, items) { return h(tag, {}, items.map(function (s) { return h('li', {}, rich(s)); })); }
+
+      var help = window.TACOA_HELP;
+      var toc = document.getElementById('toc');
+      var out = document.getElementById('sections');
+      window.TACOA_HELP_ORDER.forEach(function (key) {
+        var d = help[key];
+        if (!d) return;
+        toc.append(h('li', {}, h('a', { href: '#' + key }, d.title)));
+        out.append(h('section', { class: 'card', id: key },
+          h('h2', {}, d.title),
+          d.intro ? h('p', {}, d.intro) : null,
+          (d.tasks || []).map(function (t) { return h('div', { class: 'help-task' }, h('h4', {}, t.title), list('ol', t.steps)); }),
+          d.tips && d.tips.length ? h('div', { class: 'help-task' }, h('h4', {}, key === 'rules' ? 'Remember' : 'Good to know'), list(key === 'rules' ? 'ol' : 'ul', d.tips)) : null,
+          d.checklist ? [list('ul', d.checklist), h('div', { class: 'sign' }, h('div', {}, 'Trainee name, signature and date'), h('div', {}, 'Trainer name, signature and date'))] : null));
+      });
+      var lists = out.querySelectorAll('#practice ul');
+      if (lists.length) lists[0].className = 'checklist';
+      if (location.hash) { var t = document.getElementById(location.hash.slice(1)); if (t) t.scrollIntoView(); }
+    })();
+  </script>
+</body>
+</html>

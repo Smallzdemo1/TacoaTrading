@@ -2358,9 +2358,49 @@
       // keep the active tab visible in the swipeable tab row on phones
       if (on && phoneScreen() && b.scrollIntoView) b.scrollIntoView({ inline: 'center', block: 'nearest' });
     });
-    return TABS[name]().catch(function (err) {
+    return TABS[name]().then(function () { addHelp(name); }).catch(function (err) {
       panel.replaceChildren(h('p', { class: 'form-error' }, 'Could not load this section: ' + ((err && err.message) || 'unknown error')));
     });
+  }
+
+  // ------------------------------------------------------------------- help
+  // "How to use this page" box under each tab heading, from js/admin-help.js.
+  // It opens by itself the first time a tab is visited on a device, then stays as the user left it.
+
+  var helpOpen = {};
+
+  function helpSeen(name, mark) {
+    try {
+      var seen = JSON.parse(localStorage.getItem('tacoa-help-seen') || '{}');
+      if (mark) { seen[name] = 1; localStorage.setItem('tacoa-help-seen', JSON.stringify(seen)); }
+      return !!seen[name];
+    } catch (e) { return true; }
+  }
+
+  // Plain text with **bold** parts.
+  function rich(text) {
+    return String(text).split('**').map(function (part, i) { return i % 2 ? h('strong', {}, part) : part; });
+  }
+
+  function addHelp(name) {
+    var d = window.TACOA_HELP && window.TACOA_HELP[name];
+    var heading = panel.querySelector('h2');
+    if (!d || !heading || panel.querySelector('.help-box')) return;
+    if (!(name in helpOpen)) helpOpen[name] = !helpSeen(name);
+    helpSeen(name, true);
+    var box = h('details', { class: 'help-box' },
+      h('summary', {}, 'How to use ' + d.title),
+      h('p', {}, d.intro),
+      (d.tasks || []).map(function (t) {
+        return h('div', { class: 'help-task' }, h('h4', {}, t.title), h('ol', {}, t.steps.map(function (s) { return h('li', {}, rich(s)); })));
+      }),
+      d.tips && d.tips.length ? h('div', { class: 'help-task' }, h('h4', {}, 'Good to know'),
+        h('ul', {}, d.tips.map(function (s) { return h('li', {}, rich(s)); }))) : null,
+      h('p', { class: 'hint' }, h('a', { href: 'admin-guide.html#' + name, target: '_blank', rel: 'noopener' }, 'Open the full training guide'),
+        ' (printable, covers every tab).'));
+    box.open = helpOpen[name];
+    box.addEventListener('toggle', function () { helpOpen[name] = box.open; });
+    heading.after(box);
   }
 
   document.getElementById('tabs').addEventListener('click', function (e) {

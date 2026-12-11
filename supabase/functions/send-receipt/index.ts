@@ -24,6 +24,12 @@ const qtyFmt = (n: number) => (Math.round(Number(n) * 100) / 100).toLocaleString
 // Glass is sold in sqm, aluminium profiles in metres, accessories in pieces.
 const qtyUnit = (n: number, kind?: string | null) =>
   kind === 'accessory' ? qtyFmt(n) + (Number(n) === 1 ? ' pc' : ' pcs') : qtyFmt(n) + (kind === 'profile' ? ' m' : ' sqm');
+// Product name plus colour, matching the admin ("Slim line handle (Black)").
+const itemName = (inv: { product_name: string; colour?: string | null } | null) => {
+  if (!inv) return 'Item';
+  const c = (inv.colour ?? '').trim();
+  return c && !inv.product_name.toLowerCase().includes(c.toLowerCase()) ? `${inv.product_name} (${c})` : inv.product_name;
+};
 const priceUnit = (n: number, kind?: string | null) =>
   money(n) + (kind === 'accessory' ? ' each' : kind === 'profile' ? ' / m' : ' / sqm');
 
@@ -79,7 +85,7 @@ Deno.serve(async (req) => {
     // The receipt content always comes from the database, never from the request.
     const { data: receipt, error: receiptError } = await admin
       .from('receipts')
-      .select('id, receipt_no, customer_name, total_amount, created_at, voided_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind))')
+      .select('id, receipt_no, customer_name, total_amount, created_at, voided_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind, colour))')
       .eq('id', receiptId)
       .single();
     if (receiptError || !receipt) return json(404, { ok: false, error: 'Receipt not found.' });
@@ -90,12 +96,12 @@ Deno.serve(async (req) => {
       dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Harare'
     });
     const lines = (receipt.sales ?? []) as Array<{
-      qty_sold: number; unit_price: number; total_amount: number; detail: string | null; inventory: { product_name: string; kind: string | null } | null;
+      qty_sold: number; unit_price: number; total_amount: number; detail: string | null; inventory: { product_name: string; kind: string | null; colour: string | null } | null;
     }>;
 
     const rowsHtml = lines.map((l) => `
       <tr>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7">${esc(l.inventory?.product_name ?? 'Item')}${l.detail ? `<br /><span style="color:#555;font-size:12px">${esc(l.detail)}</span>` : ''}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7">${esc(itemName(l.inventory))}${l.detail ? `<br /><span style="color:#555;font-size:12px">${esc(l.detail)}</span>` : ''}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyUnit(l.qty_sold, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${priceUnit(l.unit_price, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.total_amount)}</td>
@@ -126,7 +132,7 @@ Deno.serve(async (req) => {
       'Tacoa General Trading',
       `Receipt ${receiptNo} - ${dateText}`,
       '',
-      ...lines.map((l) => `${l.inventory?.product_name ?? 'Item'}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty_sold, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
+      ...lines.map((l) => `${itemName(l.inventory)}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty_sold, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
       '',
       `Total: ${money(receipt.total_amount)}`
     ].join('\n');

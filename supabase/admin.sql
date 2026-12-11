@@ -29,6 +29,16 @@ $$;
 revoke all on function public.is_admin() from public, anon;
 grant execute on function public.is_admin() to authenticated;
 
+-- "Slim line handle (Black)": the name plus the colour, unless the name already says it.
+create or replace function public.product_label(p_name text, p_colour text)
+returns text
+language sql
+immutable
+as $$
+  select case when nullif(trim(p_colour), '') is null or position(lower(trim(p_colour)) in lower(p_name)) > 0
+              then p_name else p_name || ' (' || trim(p_colour) || ')' end;
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Schema additions
 -- ---------------------------------------------------------------------------
@@ -114,7 +124,10 @@ alter table public.inventory add column if not exists colour text;
 
 alter table public.voids drop constraint if exists voids_entity_type_check;
 alter table public.voids add constraint voids_entity_type_check
-  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment'));
+  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment', 'product'));
+
+-- Archived products are hidden from pick lists but keep all their history.
+alter table public.inventory add column if not exists archived_at timestamptz;
 
 -- ---------------------------------------------------------------------------
 -- Fabrication jobs (custom windows, doors...). job_lines are what the customer
@@ -311,7 +324,7 @@ begin
   returning * into v_sale;
 
   insert into public.accounting_entries (entry_type, amount, description)
-  values ('sale', v_sale.total_amount, format('Sale: %s x %s @ %s', p_qty, v_inv.product_name, p_unit_price));
+  values ('sale', v_sale.total_amount, format('Sale: %s x %s @ %s', p_qty, public.product_label(v_inv.product_name, v_inv.colour), p_unit_price));
 
   return v_sale;
 end;
@@ -401,7 +414,7 @@ begin
   returning * into v_purchase;
 
   insert into public.accounting_entries (entry_type, amount, description)
-  values ('purchase', -v_purchase.total_cost, format('Purchase: %s x %s @ %s', p_qty, v_inv.product_name, p_unit_cost));
+  values ('purchase', -v_purchase.total_cost, format('Purchase: %s x %s @ %s', p_qty, public.product_label(v_inv.product_name, v_inv.colour), round(p_unit_cost, 2)));
 
   return v_purchase;
 end;
@@ -543,7 +556,7 @@ begin
 
   insert into public.accounting_entries (entry_type, amount, description)
   values ('purchase', v_p.total_cost,
-          format('VOID purchase: %s x %s @ %s. Reason: %s', v_p.qty_bought, v_inv.product_name, v_p.unit_cost, v_reason));
+          format('VOID purchase: %s x %s @ %s. Reason: %s', v_p.qty_bought, public.product_label(v_inv.product_name, v_inv.colour), v_p.unit_cost, v_reason));
 
   return v_void.id;
 end;
@@ -651,7 +664,7 @@ begin
     -- older rows have no stored cost; fall back to the current cost
     insert into public.accounting_entries (entry_type, amount, description)
     values (v_a.adjustment_type, round(v_a.qty * coalesce(v_a.unit_cost, v_inv.unit_cost), 2),
-            format('VOID %s: %s x %s. Reason: %s', v_a.adjustment_type, v_a.qty, v_inv.product_name, v_reason));
+            format('VOID %s: %s x %s. Reason: %s', v_a.adjustment_type, v_a.qty, public.product_label(v_inv.product_name, v_inv.colour), v_reason));
   end if;
 
   return v_void.id;
@@ -1204,7 +1217,7 @@ begin
     if v_inv.kind = 'accessory' and v_qty <> trunc(v_qty) then raise exception 'Accessories are sold in whole pieces'; end if;
 
     insert into public.quote_items (quote_id, product_id, description, qty, unit_price, total_amount, detail)
-    values (v_quote.id, v_inv.id, v_inv.product_name, v_qty, v_price, round(v_qty * v_price, 2),
+    values (v_quote.id, v_inv.id, public.product_label(v_inv.product_name, v_inv.colour), v_qty, v_price, round(v_qty * v_price, 2),
             nullif(left(trim(v_item ->> 'detail'), 200), ''));
   end loop;
 
@@ -1451,3 +1464,65 @@ begin
     alter publication supabase_realtime add table public.job_applications;
   end if;
 end $$;
+-- ---------------------------------------------------------------------------
+-- Removing products. A product can be deleted only if nothing that touches
+-- money or a customer document refers to it (purchases, sales, quotes, jobs,
+-- breakages/losses/returns). Opening-stock and count corrections are removed
+-- with it. The deletion and a snapshot are logged in public.voids.
+-- Products with history are archived instead: hidden, history kept.
+-- ---------------------------------------------------------------------------
+create or replace function public.delete_product(p_product_id uuid, p_reason text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_inv public.inventory%rowtype;
+  v_reason text := trim(p_reason);
+  v_adj jsonb;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_inv from public.inventory where id = p_product_id for update;
+  if not found then raise exception 'Product not found'; end if;
+
+  if exists (select 1 from public.purchases where product_id = v_inv.id)
+     or exists (select 1 from public.sales where product_id = v_inv.id)
+     or exists (select 1 from public.quote_items where product_id = v_inv.id)
+     or exists (select 1 from public.job_materials where product_id = v_inv.id)
+     or exists (select 1 from public.stock_adjustments where product_id = v_inv.id and adjustment_type <> 'manual_adjustment') then
+    raise exception '% has purchases, sales, quotes, jobs or breakages recorded, so it cannot be deleted. Archive it instead.', v_inv.product_name;
+  end if;
+
+  select coalesce(jsonb_agg(to_jsonb(a)), '[]'::jsonb) into v_adj from public.stock_adjustments a where a.product_id = v_inv.id;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('product', v_inv.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'),
+          to_jsonb(v_inv) || jsonb_build_object('stock_adjustments', v_adj));
+
+  delete from public.stock_adjustments where product_id = v_inv.id;
+  delete from public.inventory where id = v_inv.id;
+end;
+$$;
+
+create or replace function public.set_product_archived(p_product_id uuid, p_archived boolean)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  update public.inventory
+     set archived_at = case when p_archived then coalesce(archived_at, now()) else null end, updated_at = now()
+   where id = p_product_id;
+  if not found then raise exception 'Product not found'; end if;
+end;
+$$;
+
+revoke all on function public.delete_product(uuid, text) from public, anon;
+revoke all on function public.set_product_archived(uuid, boolean) from public, anon;
+grant execute on function public.delete_product(uuid, text) to authenticated;
+grant execute on function public.set_product_archived(uuid, boolean) to authenticated;

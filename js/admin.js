@@ -109,7 +109,7 @@
     var sel = h('select', { required: true },
       h('option', { value: '' }, 'Select a product…'),
       Object.keys(KIND_GROUPS).map(function (k) {
-        var list = products.filter(function (p) { return (p.kind || 'glass') === k; });
+        var list = products.filter(function (p) { return (p.kind || 'glass') === k && !p.archived_at; });
         if (!list.length) return null;
         return h('optgroup', { label: KIND_GROUPS[k] }, list.map(function (p) {
           return h('option', { value: p.id },
@@ -154,8 +154,10 @@
 
     function setModes() {
       var k = kind();
+      var p = productById(product.value);
       var prev = mode.value;
-      var list = k === 'profile' ? [['full', 'Full lengths'], ['cut', 'Cut to length']]
+      // Profiles without a set length (rubbers, seals) are only sold by the metre.
+      var list = k === 'profile' ? (p && Number(p.length_mm) > 0 ? [['full', 'Full lengths'], ['cut', 'Cut to length']] : [['cut', 'By the metre']])
         : k === 'accessory' ? [['each', 'Pieces']]
         : [['sheet', 'Whole sheets'], ['cut', 'Cut to size']];
       mode.replaceChildren.apply(mode, list.map(function (o) { return h('option', { value: o[0] }, o[1]); }));
@@ -404,7 +406,7 @@
 
   function productFilter() {
     return h('select', {}, h('option', { value: '' }, 'All products'),
-      products.map(function (p) { return h('option', { value: p.id }, p.product_name); }));
+      products.map(function (p) { return h('option', { value: p.id }, productName(p) + (p.archived_at ? ' (archived)' : '')); }));
   }
 
   // extra = [{ key, label, el }] for tab-specific filters (search, product, type...).
@@ -514,7 +516,7 @@
         stockValue += Number(p.stock_on_hand) * Number(p.unit_cost);
         retailValue += Number(p.stock_on_hand) * Number(p.selling_price);
       });
-      var low = products.filter(function (p) { return Number(p.stock_on_hand) <= Number(p.reorder_level); });
+      var low = products.filter(function (p) { return !p.archived_at && Number(p.stock_on_hand) <= Number(p.reorder_level); });
       var net = Number(rep.net_profit);
 
       panel.replaceChildren(
@@ -586,10 +588,12 @@
         show(fSheetW, k === 'glass');
         show(fSheetH, k === 'glass');
         show(fLength, k === 'profile');
+        lengthMm.required = false; // blank = sold by the metre only (rubbers, seals)
         var len = parseInt(lengthMm.value, 10);
         perLength.textContent = k === 'profile' && len > 0
           ? 'Per full length of ' + len + ' mm: cost ' + money((parseFloat(cost.value) || 0) * len / 1000) +
             ', price ' + money((parseFloat(price.value) || 0) * len / 1000) + '. Stock is counted in metres.'
+          : k === 'profile' ? 'No full length set: sold by the metre only (e.g. rubbers and seals). Stock is counted in metres.'
           : k === 'accessory' ? 'Accessories are counted and sold in whole pieces.' : '';
       }
       kindSel.addEventListener('change', layout);
@@ -605,7 +609,7 @@
           unit_cost: parseFloat(cost.value),
           selling_price: parseFloat(price.value),
           cut_price: k === 'accessory' ? 0 : parseFloat(cutPrice.value),
-          length_mm: k === 'profile' ? parseInt(lengthMm.value, 10) : null,
+          length_mm: k === 'profile' && parseInt(lengthMm.value, 10) > 0 ? parseInt(lengthMm.value, 10) : null,
           reorder_level: parseFloat(reorder.value)
         };
         if (k === 'glass') {
@@ -641,22 +645,56 @@
 
       var filter = h('select', { 'aria-label': 'Show product type', onchange: function (ev) { invKind = ev.target.value; showTab('inventory'); } },
         h('option', { value: '' }, 'All products'),
-        Object.keys(KIND_GROUPS).map(function (k) { return h('option', { value: k }, KIND_GROUPS[k]); }));
+        Object.keys(KIND_GROUPS).map(function (k) { return h('option', { value: k }, KIND_GROUPS[k]); }),
+        h('option', { value: 'archived' }, 'Archived products'));
       filter.value = invKind;
 
-      var rows = products.filter(function (p) { return !invKind || (p.kind || 'glass') === invKind; }).map(function (p) {
+      function rowAction(label, cls, fn) { return h('button', { type: 'button', class: 'btn btn-small ' + (cls || ''), onclick: fn }, label); }
+
+      function setArchived(p, on) {
+        db.rpc('set_product_archived', { p_product_id: p.id, p_archived: on }).then(must).then(function () {
+          if (editing && editing.id === p.id) editing = null;
+          toast(productName(p) + (on ? ' archived. Find it under Show \u2192 Archived products.' : ' restored.'), 'ok');
+          return showTab('inventory');
+        }).catch(function (err) { toast((err && err.message) || 'Could not update the product.', 'error'); });
+      }
+
+      var shown = products.filter(function (p) {
+        if (invKind === 'archived') return !!p.archived_at;
+        return !p.archived_at && (!invKind || (p.kind || 'glass') === invKind);
+      });
+      var rows = shown.map(function (p) {
         var k = p.kind || 'glass';
         var margin = Number(p.selling_price) > 0 ? ((p.selling_price - p.unit_cost) / p.selling_price) * 100 : 0;
         var low = Number(p.stock_on_hand) <= Number(p.reorder_level);
-        var info = [KIND_LABELS[k], p.colour, k === 'profile' && p.length_mm ? p.length_mm + ' mm lengths' : null].filter(Boolean).join(' \u00b7 ');
+        var kindText = k === 'profile' && !p.length_mm ? 'Sold by the metre' : KIND_LABELS[k];
+        var info = [kindText, p.colour, k === 'profile' && p.length_mm ? p.length_mm + ' mm lengths' : null].filter(Boolean).join(' \u00b7 ');
         return [
           h('div', {}, p.product_name, h('div', { class: 'muted' }, info)), p.category,
           h('span', { class: 'badge ' + (Number(p.stock_on_hand) === 0 ? 'bad' : low ? 'warn' : '') }, qtyUnit(p.stock_on_hand, k)),
           priceUnit(p.unit_cost, k), priceUnit(p.selling_price, k), k === 'accessory' ? '\u2014' : priceUnit(p.cut_price, k), pct(margin),
           money(p.stock_on_hand * p.unit_cost),
-          h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
-            editing = p; showTab('inventory'); window.scrollTo(0, 0);
-          } }, 'Edit')
+          h('div', { class: 'row-actions' },
+            p.archived_at ? null : rowAction('Edit', '', function () { editing = p; showTab('inventory'); window.scrollTo(0, 0); }),
+            p.archived_at
+              ? rowAction('Restore', '', function () { setArchived(p, false); })
+              : rowAction('Archive', '', function () {
+                  if (window.confirm('Archive ' + productName(p) + '? It will be hidden from sales, quotes and purchases. Its history stays, and you can restore it any time.')) setArchived(p, true);
+                }),
+            rowAction('Delete', 'btn-danger-outline', function () {
+              openVoidDialog({
+                title: 'Product',
+                heading: 'Delete ' + productName(p),
+                confirmLabel: 'Delete product',
+                reasonLabel: 'Reason for deleting (kept for audit)',
+                placeholder: 'e.g. Added by mistake / duplicate of another product',
+                done: 'Product deleted. The reason has been saved.',
+                details: [p.category, KIND_LABELS[k] + ', ' + qtyUnit(p.stock_on_hand, k) + ' in stock'],
+                effect: 'Only possible if it has never been bought, sold, quoted, used on a job or written off. Opening stock and count corrections are removed with it. If it has history, archive it instead.',
+                rpc: 'delete_product',
+                params: { p_product_id: p.id }
+              });
+            }))
         ];
       });
 
@@ -665,7 +703,8 @@
         card(e ? 'Edit product' : 'Add product', form),
         card('Products',
           h('div', { class: 'range' }, field('Show', filter)),
-          table(['Product', 'Category', 'In stock', 'Cost', 'Price', 'Cut price', 'Margin', 'Stock value', ''], rows, [2, 3, 4, 5, 6, 7]))
+          table(['Product', 'Category', 'In stock', 'Cost', 'Price', 'Cut price', 'Margin', 'Stock value', ''], rows, [2, 3, 4, 5, 6, 7]),
+          invKind === 'archived' ? h('p', { class: 'hint' }, 'Archived products are hidden from sales, quotes, jobs and purchases. Their past records are unchanged.') : null)
       );
     });
   }
@@ -680,7 +719,7 @@
 
   function fetchReceipt(id) {
     return db.from('receipts')
-      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind)), ' + VOID_EMBED)
+      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind, colour)), ' + VOID_EMBED)
       .eq('id', id).single().then(must);
   }
 
@@ -697,7 +736,7 @@
       dateLine: fmtDate(r.created_at),
       who: [r.customer_name || 'Walk-in customer', r.customer_phone, r.customer_email].filter(Boolean),
       lines: (r.sales || []).map(function (s) {
-        return { name: s.inventory ? s.inventory.product_name : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount, kind: s.inventory ? s.inventory.kind : null };
+        return { name: s.inventory ? productName(s.inventory) : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount, kind: s.inventory ? s.inventory.kind : null };
       }),
       total: r.total_amount,
       footer: ['Thank you for your business. Please keep this receipt as proof of purchase.'],
@@ -816,7 +855,7 @@
 
     var rows = lines.map(function (s) {
       var k = s.inventory ? s.inventory.kind : null;
-      return [itemLabel(s.inventory ? s.inventory.product_name : '\u2014', s.detail), qtyUnit(s.qty_sold, k), priceUnit(s.unit_price, k), money(s.total_amount)];
+      return [itemLabel(s.inventory ? productName(s.inventory) : '\u2014', s.detail), qtyUnit(s.qty_sold, k), priceUnit(s.unit_price, k), money(s.total_amount)];
     });
     var totalRow = ['Total', '', '', money(r.total_amount)];
     totalRow.rowClass = 'total';
@@ -963,7 +1002,7 @@
 
   function renderPurchases() {
     var hs = hist('purchases');
-    var purchasesQuery = db.from('purchases').select('*, inventory(product_name, kind), ' + VOID_EMBED, { count: 'exact' });
+    var purchasesQuery = db.from('purchases').select('*, inventory(product_name, kind, colour), ' + VOID_EMBED, { count: 'exact' });
     if (hs.product) purchasesQuery = purchasesQuery.eq('product_id', hs.product);
     if (searchText(hs.supplier)) purchasesQuery = purchasesQuery.ilike('supplier', '%' + searchText(hs.supplier) + '%');
     return Promise.all([
@@ -1030,7 +1069,7 @@
             { key: 'supplier', label: 'Supplier', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Any supplier' }) }]),
           table(['Date', 'Product', 'Qty', 'Unit cost', 'Total', 'Supplier', ''],
           history.map(function (p) {
-            var name = p.inventory ? p.inventory.product_name : '—';
+            var name = p.inventory ? productName(p.inventory) : '—';
             var k = p.inventory ? p.inventory.kind : null;
             return voidedRow([fmtDate(p.created_at), name, qtyUnit(p.qty_bought, k),
               priceUnit(p.unit_cost, k), money(p.total_cost), p.supplier || '—',
@@ -1075,7 +1114,7 @@
 
   function renderAdjustments() {
     var hs = hist('adjustments');
-    var adjQuery = db.from('stock_adjustments').select('*, inventory(product_name, kind), ' + VOID_EMBED, { count: 'exact' });
+    var adjQuery = db.from('stock_adjustments').select('*, inventory(product_name, kind, colour), ' + VOID_EMBED, { count: 'exact' });
     if (hs.product) adjQuery = adjQuery.eq('product_id', hs.product);
     if (hs.type) adjQuery = adjQuery.eq('adjustment_type', hs.type);
     return Promise.all([
@@ -1119,7 +1158,7 @@
               Object.keys(ADJ_LABELS).map(function (k) { return h('option', { value: k }, ADJ_LABELS[k]); })) }]),
           table(['Date', 'Product', 'Type', 'Qty', 'Reason', ''],
           history.map(function (a) {
-            var name = a.inventory ? a.inventory.product_name : '—';
+            var name = a.inventory ? productName(a.inventory) : '—';
             var label = ADJ_LABELS[a.adjustment_type] || a.adjustment_type;
             var k = a.inventory ? a.inventory.kind : null;
             return voidedRow([fmtDate(a.created_at), name,
@@ -1246,6 +1285,9 @@
     }
     if (v.entity_type === 'job_payment') {
       return 'Job payment: ' + jobNo(s.job_no) + ' (' + money(s.amount) + (s.customer_name ? ', ' + s.customer_name : '') + ')';
+    }
+    if (v.entity_type === 'product') {
+      return 'Product deleted: ' + productName(s) + (s.category ? ' (' + s.category + ')' : '');
     }
     return (ADJ_LABELS[s.adjustment_type] || 'Adjustment') + ': ' + qtyUnit(s.qty, snapKind(s)) + ' ' + (s.product_name || '');
   }
@@ -1630,7 +1672,7 @@
 
   function fetchJob(id) {
     return db.from('jobs')
-      .select('*, job_lines(*), job_materials(*, inventory(product_name, kind)), job_payments(*, ' + VOID_EMBED + ')')
+      .select('*, job_lines(*), job_materials(*, inventory(product_name, kind, colour)), job_payments(*, ' + VOID_EMBED + ')')
       .eq('id', id).single().then(must).then(function (j) {
         (j.job_lines || []).sort(function (a, b) { return a.position - b.position; });
         (j.job_materials || []).sort(function (a, b) { return a.created_at < b.created_at ? -1 : 1; });
@@ -1703,7 +1745,7 @@
     });
     d.materials = (j.job_materials || []).map(function (m) {
       var p = productById(m.product_id);
-      return { product_id: m.product_id, name: p ? productName(p) : (m.inventory ? m.inventory.product_name : 'Product'),
+      return { product_id: m.product_id, name: p ? productName(p) : (m.inventory ? productName(m.inventory) : 'Product'),
         kind: p ? p.kind : (m.inventory ? m.inventory.kind : null), qty: Number(m.qty), detail: m.detail,
         unit_cost: p ? Number(p.unit_cost) : Number(m.unit_cost) };
     });
@@ -1790,7 +1832,7 @@
     // Materials
     var matRows = mats.map(function (m) {
       var k = m.inventory ? m.inventory.kind : null;
-      return [m.inventory ? m.inventory.product_name : '\u2014', qtyUnit(m.qty, k), m.detail || '\u2014',
+      return [m.inventory ? productName(m.inventory) : '\u2014', qtyUnit(m.qty, k), m.detail || '\u2014',
         money(round2(Number(m.qty) * Number(m.unit_cost))),
         m.issued_at ? h('span', { class: 'badge' }, 'Taken ' + fmtDate(m.issued_at)) : h('span', { class: 'badge warn' }, 'Not yet')];
     });

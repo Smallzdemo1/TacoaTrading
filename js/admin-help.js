@@ -92,7 +92,7 @@ window.TACOA_HELP = {
         'Choose the **Type**: Glass (sqm), Aluminium profile (metres) or Accessory (pieces).',
         'Enter the **Product name**, **Category** and, if it matters, the **Colour / finish**.',
         'Enter the cost and the prices. Glass has a whole-sheet price and a cut-to-size price per sqm. Profiles have a full-length and a cut-to-length price per metre. Accessories have a price each.',
-        'Glass: enter the **Sheet width** and **Sheet height** in mm. Profiles: enter the **Full length** in mm (e.g. 6000).',
+        'Glass: enter the **Sheet width** and **Sheet height** in mm. Profiles: enter the **Full length** in mm (e.g. 6000). Leave it blank for items sold only by the metre, such as rubbers and seals.',
         '**Reorder level**: when stock falls to this amount it appears under Low stock.',
         '**Opening stock**: how much is already on the shelf. Enter 0 if none.',
         'Press **Add product**.'
@@ -100,6 +100,11 @@ window.TACOA_HELP = {
       { title: 'Change a price or details', steps: [
         'Find the product in the **Products** list and press **Edit**.',
         'Change what you need and press **Save changes** (or **Cancel**).'
+      ] },
+      { title: 'Remove a product', steps: [
+        '**Archive**: hides a product you no longer stock from sales, quotes, jobs and purchases. Its history stays and it still counts in past reports. To bring it back, choose **Show** → **Archived products** and press **Restore**.',
+        '**Delete**: only for a product added by mistake that has never been bought, sold, quoted, used on a job or written off. Press **Delete**, type the reason and confirm. The reason is kept in the Voids log under Accounting.',
+        'If Delete says the product has history, use Archive instead.'
       ] }
     ],
     tips: [

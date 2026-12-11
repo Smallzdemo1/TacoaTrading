@@ -1526,3 +1526,60 @@ revoke all on function public.delete_product(uuid, text) from public, anon;
 revoke all on function public.set_product_archived(uuid, boolean) from public, anon;
 grant execute on function public.delete_product(uuid, text) to authenticated;
 grant execute on function public.set_product_archived(uuid, boolean) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Settings edited in the admin: terms & conditions printed on quotes, and the
+-- deposit percentage ({deposit} in the terms text is replaced with it).
+-- Defaults are only inserted once, so edits survive re-running this file.
+-- ---------------------------------------------------------------------------
+create table if not exists public.settings (
+  key text primary key,
+  value text not null,
+  updated_by text,
+  updated_at timestamptz not null default now()
+);
+alter table public.settings enable row level security;
+drop policy if exists "Admins read settings" on public.settings;
+create policy "Admins read settings" on public.settings for select to authenticated using (public.is_admin());
+
+insert into public.settings (key, value) values
+('deposit_percent', '50'),
+('terms_fabrication',
+'Payment: a {deposit}% deposit is required before any work begins. The balance is due on completion, or on the date agreed with us, whichever comes first.
+Deposits: once manufacturing has started, the deposit is non-refundable.
+Glass and finishes: please confirm your glass type, colour and finish before manufacturing begins. Changes requested after manufacturing has started may be charged.
+Measurements: we take final measurements on site before manufacturing. The final price and timelines are based on these measurements.
+Special items: non-standard items, such as specialised doors, are priced separately and made only on the customer''s written request.
+Lead times: orders of more than 20 windows need about 14 working days for manufacturing and delivery.
+Ownership: all goods remain the property of Tacoa General Trading until paid for in full.
+Breakage: once goods are installed or collected, glass breakage is the customer''s responsibility.
+Collection: orders not collected within 30 days of being ready may incur storage charges.'),
+('terms_quote',
+'Prices are valid until the date shown and are subject to stock availability.
+Payment: payment in full is due before goods are cut or collected.
+Cut glass: glass cut to your measurements cannot be returned or exchanged.
+Ownership: all goods remain the property of Tacoa General Trading until paid for in full.
+Breakage: once goods are collected, glass breakage is the customer''s responsibility.
+Collection: orders not collected within 30 days may incur storage charges.')
+on conflict (key) do nothing;
+
+create or replace function public.save_setting(p_key text, p_value text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v text := trim(coalesce(p_value, ''));
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if p_key not in ('deposit_percent', 'terms_fabrication', 'terms_quote') then raise exception 'Unknown setting'; end if;
+  if p_key = 'deposit_percent' and (v !~ '^\d{1,3}$' or v::int > 100) then raise exception 'Deposit must be a whole number from 0 to 100'; end if;
+  if char_length(v) > 5000 then raise exception 'That text is too long (5000 characters at most)'; end if;
+  insert into public.settings (key, value, updated_by, updated_at)
+  values (p_key, v, auth.jwt() ->> 'email', now())
+  on conflict (key) do update set value = excluded.value, updated_by = excluded.updated_by, updated_at = now();
+end;
+$$;
+revoke all on function public.save_setting(text, text) from public, anon;
+grant execute on function public.save_setting(text, text) to authenticated;

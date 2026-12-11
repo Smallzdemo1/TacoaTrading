@@ -308,6 +308,42 @@
     };
   }
 
+  // Settings edited in the admin (terms & conditions, deposit %). Loaded by the tabs that print quotes.
+  var settings = {};
+  function loadSettings() {
+    return db.from('settings').select('key, value').then(function (r) {
+      must(r).forEach(function (s) { settings[s.key] = s.value; });
+    });
+  }
+  function depositPct() {
+    var n = parseInt(settings.deposit_percent, 10);
+    return n >= 0 && n <= 100 ? n : 50;
+  }
+  // One term per line; {deposit} becomes the deposit percentage.
+  function termsLines(key) {
+    return String(settings[key] || '').replace(/\{deposit\}/g, String(depositPct()))
+      .split(/\r?\n/).map(function (t) { return t.trim(); }).filter(Boolean);
+  }
+
+  // Collapsible editor for a terms text (and the deposit % on the fabrication terms).
+  function termsCard(key, title, intro, withDeposit) {
+    var text = h('textarea', { rows: '11', maxlength: 5000 });
+    text.value = settings[key] || '';
+    var dep = withDeposit ? numberInput({ min: '0', max: '100', step: '1', value: String(depositPct()) }) : null;
+    var form = h('form', { onsubmit: submitHandler(function () {
+      var jobs = [db.rpc('save_setting', { p_key: key, p_value: text.value }).then(must)];
+      if (dep) jobs.push(db.rpc('save_setting', { p_key: 'deposit_percent', p_value: String(parseInt(dep.value, 10)) }).then(must));
+      return Promise.all(jobs);
+    }, 'Terms saved. New PDFs will use them.') },
+      h('p', { class: 'hint', style: 'margin-top:0' }, intro),
+      dep ? h('div', { class: 'form-grid' }, field('Deposit before work starts (%)', dep)) : null,
+      field('Terms (one per line; they are numbered on the PDF)', text),
+      withDeposit ? h('p', { class: 'hint' }, 'Write {deposit} where the deposit % should appear.') : null,
+      h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save terms')));
+    return h('section', { class: 'card' },
+      h('details', {}, h('summary', { class: 'terms-summary' }, title), form));
+  }
+
   function loadProducts() {
     return db.from('inventory').select('*').order('product_name').then(function (r) {
       products = must(r);
@@ -747,16 +783,30 @@
     };
   }
 
+  // Logo for PDFs, loaded once as a data URL (jsPDF needs the image data, not a link).
+  var pdfLogo = null;
+  fetch('assets/icons/icon-512.png').then(function (r) { return r.ok ? r.blob() : null; }).then(function (blob) {
+    if (!blob) return;
+    var fr = new FileReader();
+    fr.onload = function () { pdfLogo = fr.result; };
+    fr.readAsDataURL(blob);
+  }).catch(function () { /* PDFs still work without the logo */ });
+
   function buildPdf(d) {
     var doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4' });
     var L = 15, R = 195, y = 20;
+    var TX = L; // where the company name starts (moves right of the logo)
+    if (pdfLogo) {
+      doc.addImage(pdfLogo, 'PNG', L, y - 7, 17, 17);
+      TX = L + 21;
+    }
 
     doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.setTextColor(14, 77, 43);
-    doc.text('Tacoa General Trading', L, y);
+    doc.text('Tacoa General Trading', TX, y);
     doc.setFontSize(20); doc.text(d.title, R, y, { align: 'right' });
     doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(90, 90, 90);
-    doc.text('913 Industrial Road, Kwekwe, Midlands, Zimbabwe', L, y + 6);
-    doc.text('+263 78 878 7922  |  info@tacoatrading.com', L, y + 11);
+    doc.text('913 Industrial Road, Kwekwe, Midlands, Zimbabwe', TX, y + 6);
+    doc.text('+263 78 878 7922  |  info@tacoatrading.com', TX, y + 11);
     doc.text(d.number, R, y + 6, { align: 'right' });
     doc.text(d.dateLine, R, y + 11, { align: 'right' });
 
@@ -807,6 +857,21 @@
     var fy = y + 16;
     if (fy + foot.length * 4.5 > 285) { doc.addPage(); fy = 20; }
     doc.text(foot, L, fy);
+
+    if (d.terms && d.terms.length) {
+      var ty = fy + foot.length * 4.5 + 8;
+      if (ty + 14 > 285) { doc.addPage(); ty = 20; }
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(14, 77, 43);
+      doc.text('Terms & Conditions', L, ty);
+      ty += 6;
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(70, 70, 70);
+      d.terms.forEach(function (t, i) {
+        var lines = doc.splitTextToSize((i + 1) + '. ' + t, R - L);
+        if (ty + lines.length * 4 > 285) { doc.addPage(); ty = 20; }
+        doc.text(lines, L, ty);
+        ty += lines.length * 4 + 1.5;
+      });
+    }
     return doc;
   }
 
@@ -1460,6 +1525,7 @@
       }),
       total: q.total_amount,
       footer: footer,
+      terms: termsLines('terms_quote'),
       fileName: 'Quote-' + quoteNo(q.quote_no) + '.pdf',
       phone: q.customer_phone,
       whatsappText: (f ? 'Hi ' + f + ', here' : 'Here') + ' is your quotation ' + quoteNo(q.quote_no) +
@@ -1544,7 +1610,8 @@
       loadProducts(),
       db.from('quotes').select('id, quote_no, customer_name, total_amount, valid_until, status, created_at, emailed_at')
         .order('created_at', { ascending: false }).limit(100),
-      viewingQuote ? fetchQuote(viewingQuote) : Promise.resolve(null)
+      viewingQuote ? fetchQuote(viewingQuote) : Promise.resolve(null),
+      loadSettings()
     ]).then(function (res) {
       var history = must(res[1]);
       var open = res[2];
@@ -1626,7 +1693,9 @@
         h('h2', {}, 'Quotes'),
         open ? quoteCard(open) : '',
         card('New quote', form),
-        card('Recent quotes', table(['Quote', 'Date', 'Customer', 'Total', 'Valid until', 'Status', ''], rows, [3]))
+        card('Recent quotes', table(['Quote', 'Date', 'Customer', 'Total', 'Valid until', 'Status', ''], rows, [3])),
+        termsCard('terms_quote', 'Terms & conditions on quotes',
+          'Printed at the end of every quote PDF from this tab (download, WhatsApp and email).', false)
       );
     });
   }
@@ -1701,6 +1770,7 @@
       }),
       total: j.total_amount,
       footer: footer,
+      terms: termsLines('terms_fabrication'),
       fileName: (isQuote ? 'Quote-' : 'Order-') + jobNo(j.job_no) + '.pdf',
       phone: j.customer_phone,
       whatsappText: (f ? 'Hi ' + f + ', here' : 'Here') + ' is your ' + (isQuote ? 'quotation' : 'order') + ' ' + jobNo(j.job_no) +
@@ -1863,7 +1933,10 @@
     });
     var payForm = null;
     if (j.status !== 'cancelled' && balance > 0) {
-      var amount = numberInput({ min: '0.01', step: '0.01', max: String(balance), value: String(balance) });
+      // First payment defaults to the deposit from the terms; later ones to the balance.
+      var deposit = round2(Number(j.total_amount) * depositPct() / 100);
+      var firstPay = paid === 0 && deposit > 0 && deposit < balance;
+      var amount = numberInput({ min: '0.01', step: '0.01', max: String(balance), value: String(firstPay ? deposit : balance) });
       var method = h('select', {}, PAY_METHODS.map(function (m) { return h('option', { value: m }, m); }));
       var note = h('input', { type: 'text', maxlength: 200, placeholder: j.status === 'quote' ? 'e.g. Deposit' : 'e.g. Balance on completion' });
       payForm = h('form', { onsubmit: submitHandler(function () {
@@ -1871,6 +1944,7 @@
       }, 'Payment recorded') },
         h('div', { class: 'form-grid' }, field('Amount ($)', amount), field('Method', method), field('Note', note),
           h('div', {}, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Record payment'))),
+        firstPay ? h('p', { class: 'hint' }, 'Filled in with the ' + depositPct() + '% deposit (' + money(deposit) + '). Change it if the customer pays a different amount.') : null,
         j.status === 'quote' ? h('p', { class: 'hint' }, 'Recording a payment (e.g. a deposit) also marks the quote accepted.') : null);
     }
 
@@ -2040,7 +2114,8 @@
     return Promise.all([
       loadProducts(),
       filteredHistory(query, hs),
-      viewingJob ? fetchJob(viewingJob) : Promise.resolve(null)
+      viewingJob ? fetchJob(viewingJob) : Promise.resolve(null),
+      loadSettings()
     ]).then(function (res) {
       var list = must(res[1]);
       var total = res[1].count;
@@ -2070,7 +2145,9 @@
             { key: 'q', label: 'Search', el: h('input', { type: 'search', maxlength: 80, placeholder: 'Job no., title, customer, phone' }) }],
             { voids: false }),
           table(['Job', 'Date', 'Title', 'Customer', 'Total', 'Paid', 'Balance', 'Status', ''], rows, [4, 5, 6]),
-          historyFooter('jobs', list.length, total))
+          historyFooter('jobs', list.length, total)),
+        termsCard('terms_fabrication', 'Terms & conditions on fabrication quotes and orders',
+          'Printed at the end of every fabrication quote and order PDF. The deposit % also sets the first payment amount on a job.', true)
       );
     });
   }

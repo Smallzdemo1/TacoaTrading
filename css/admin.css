@@ -130,6 +130,8 @@ tr.total td { font-weight: 700; border-top: 2px solid var(--primary-dark); }
 .history-filter { margin-bottom: 12px; }
 .job-summary { margin: 12px 0; padding: 10px 12px; background: var(--primary-pale); border-radius: 8px; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.terms-summary { cursor: pointer; font-weight: 600; color: var(--primary-dark); }
+details[open] > .terms-summary { margin-bottom: 10px; }
 .msg-cell { max-width: 360px; white-space: pre-wrap; word-break: break-word; }
 
 /* Voids */

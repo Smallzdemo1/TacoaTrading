@@ -173,6 +173,7 @@ window.TACOA_HELP = {
     tips: [
       'From an enquiry, press **Create quote** in Enquiries and the customer details are filled in for you.',
       'An open quote past its date shows as **Expired**. Create a new one if prices have changed.',
+      'The terms & conditions printed on quotes can be changed at the bottom of this tab under **Terms & conditions on quotes**.',
       'Windows, doors and installation are quoted in **Fabrication**, not here.'
     ]
   },
@@ -194,7 +195,7 @@ window.TACOA_HELP = {
         '**Mark completed (installed / collected)**: the job is done.'
       ] },
       { title: 'Record a payment', steps: [
-        'Open the job, enter the **Amount**, **Method** and a **Note** (e.g. Deposit) and press **Record payment**.',
+        'Open the job, enter the **Amount**, **Method** and a **Note** (e.g. Deposit) and press **Record payment**. The first payment is filled in with the deposit from the terms (e.g. 50%); change it if the customer pays a different amount.',
         'Use **PDF** or **WhatsApp** next to the payment to give the customer a receipt for it.',
         'The **Balance due** shows what is still owed. A deposit on a quote also marks it accepted.'
       ] },
@@ -205,6 +206,11 @@ window.TACOA_HELP = {
         'Press **Cancel job** and type the reason.',
         'Payments are not refunded automatically: void them, or record the refund as an expense in Accounting.',
         'Unused material that was already taken can be put back with a **Stock count correction**.'
+      ] },
+      { title: 'Change the terms & conditions or deposit', steps: [
+        'At the bottom of the Fabrication tab, open **Terms & conditions on fabrication quotes and orders**.',
+        'Edit the terms (one per line) and the **Deposit** %, then press **Save terms**. {deposit} in the text is replaced with the deposit %.',
+        'They are printed on every fabrication quote and order PDF made after saving.'
       ] }
     ],
     tips: [

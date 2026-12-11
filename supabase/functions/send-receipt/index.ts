@@ -109,6 +109,7 @@ Deno.serve(async (req) => {
 
     const html = `
       <div style="font-family:Arial,sans-serif;font-size:15px;color:#1a1a1a;max-width:640px">
+        <img src="https://www.tacoatrading.com/assets/icons/icon-192.png" width="56" height="56" alt="Tacoa" style="display:block;margin:0 0 10px;border-radius:12px" />
         <h2 style="margin:0 0 4px;color:#0e4d2b">Tacoa General Trading</h2>
         <p style="margin:0 0 16px;color:#555">913 Industrial Road, Kwekwe, Midlands, Zimbabwe<br />+263 78 878 7922 &middot; ${esc(businessEmail)}</p>
         <p>${receipt.customer_name ? 'Hi ' + esc(receipt.customer_name) + ',' : 'Hello,'}</p>

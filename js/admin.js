@@ -377,7 +377,7 @@
       if (text.length < 5) { error.textContent = 'Please explain why (at least 5 characters).'; error.hidden = false; return; }
       confirmBtn.disabled = true;
       error.hidden = true;
-      db.rpc(opts.rpc, Object.assign({ p_reason: text }, opts.params)).then(must).then(function () {
+      db.rpc(opts.rpc, Object.assign({ p_reason: text }, opts.params, opts.moreParams ? opts.moreParams() : {})).then(must).then(function () {
         close();
         toast(opts.done || opts.title + ' voided. The reason has been saved.', 'ok');
         return showTab(current);
@@ -390,6 +390,7 @@
       h('h3', {}, opts.heading || 'Void ' + opts.title.toLowerCase()),
       h('ul', { class: 'void-details' }, opts.details.map(function (d) { return h('li', {}, d); })),
       h('p', { class: 'hint' }, opts.effect),
+      opts.fields || null,
       field(opts.reasonLabel || 'Reason for voiding (kept for audit)', reason),
       error,
       h('div', { class: 'form-actions' },
@@ -1634,6 +1635,7 @@
       var qty = numberInput({ min: '0.01', step: '0.01', value: '1' });
       var cost = numberInput({ min: '0', step: '0.01' });
       var supplier = h('input', { type: 'text', maxlength: 120 });
+      var receivedOn = h('input', { type: 'date', required: true, value: isoDay(new Date()), max: isoDay(new Date()) });
       var fQty = field('Quantity received (sqm)', qty);
       var fCost = field('Cost per sqm ($)', cost);
       var conv = h('p', { class: 'hint' }, '');
@@ -1669,11 +1671,12 @@
           p_product_id: product.value,
           p_qty: m ? Math.round(parseFloat(qty.value) * m * 100) / 100 : parseFloat(qty.value),
           p_unit_cost: m ? parseFloat(cost.value) / m : parseFloat(cost.value),
-          p_supplier: supplier.value
+          p_supplier: supplier.value,
+          p_received_on: receivedOn.value || null
         }).then(must);
       }, 'Stock received') },
         h('div', { class: 'form-grid' },
-          field('Product', product), fQty, fCost, field('Supplier (optional)', supplier)),
+          field('Product', product), fQty, fCost, field('Supplier (optional)', supplier), field('Date received', receivedOn)),
         conv,
         h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Receive stock')),
         h('p', { class: 'hint' }, 'The product cost is updated to the average of existing stock and this delivery.')
@@ -1694,6 +1697,24 @@
             var k = p.inventory ? p.inventory.kind : null;
             return voidedRow([fmtDate(p.created_at), name, qtyUnit(p.qty_bought, k),
               priceUnit(p.unit_cost, k), money(p.total_cost), p.supplier || '—',
+              h('div', { class: 'row-actions' }, p.voided_at ? null : h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+                var day = h('input', { type: 'date', required: true, value: isoDay(new Date(p.created_at)), max: isoDay(new Date()) });
+                openVoidDialog({
+                  heading: 'Change date received',
+                  title: 'Purchase',
+                  details: [qtyUnit(p.qty_bought, k) + ' of ' + name + ', ' + money(p.total_cost) + (p.supplier ? ' from ' + p.supplier : ''),
+                    'Now dated ' + fmtDate(p.created_at)],
+                  effect: 'Moves this purchase and its ledger entry to the day the stock was received. Stock, cost and amounts do not change. The change is logged in Accounting > Date changes.',
+                  fields: field('Date received', day),
+                  moreParams: function () { return { p_received_on: day.value }; },
+                  rpc: 'set_purchase_date',
+                  params: { p_purchase_id: p.id },
+                  reasonLabel: 'Reason for the change (kept for audit)',
+                  placeholder: 'e.g. Delivered on 22 October, entered late',
+                  confirmLabel: 'Change date',
+                  done: 'Date changed. The reason has been saved.'
+                });
+              } }, 'Change date'),
               voidCell(p, function () {
                 openVoidDialog({
                   title: 'Purchase',
@@ -1704,7 +1725,7 @@
                   rpc: 'void_purchase',
                   params: { p_purchase_id: p.id }
                 });
-              })], p);
+              }))], p);
           }), [2, 3, 4]),
           historyFooter('purchases', history.length, historyTotal)),
         h('p', { class: 'hint' }, 'Entered something by mistake? Use Void. Records are never deleted; the reason is kept for audit.')
@@ -1847,18 +1868,36 @@
     var voidsQuery = db.from('voids').select('*').order('voided_at', { ascending: false }).limit(100);
     if (r.from) voidsQuery = voidsQuery.gte('voided_at', r.from);
     if (r.to) voidsQuery = voidsQuery.lt('voided_at', r.to);
+    var changesQuery = db.from('date_changes').select('*').order('changed_at', { ascending: false }).limit(100);
+    if (r.from) changesQuery = changesQuery.gte('changed_at', r.from);
+    if (r.to) changesQuery = changesQuery.lt('changed_at', r.to);
 
     return Promise.all([
       db.rpc('accounting_report', { p_from: r.from, p_to: r.to }),
       ledgerQuery,
       voidsQuery,
       loadProducts(),
-      db.rpc('expense_breakdown', { p_from: r.from, p_to: r.to })
+      db.rpc('expense_breakdown', { p_from: r.from, p_to: r.to }),
+      changesQuery
     ]).then(function (res) {
       var rep = must(res[0])[0];
       var ledger = must(res[1]);
       var voids = must(res[2]);
       var breakdown = must(res[4]);
+      var changes = res[5].error ? [] : res[5].data;
+      // What each changed purchase was, filled in once loaded.
+      var changeWhat = {};
+      var changeIds = changes.map(function (c) { return c.entity_id; });
+      if (changeIds.length) {
+        db.from('purchases').select('id, qty_bought, total_cost, supplier, inventory(product_name, kind, colour)').in('id', changeIds).then(function (pr) {
+          (pr.data || []).forEach(function (p) {
+            (changeWhat[p.id] || []).forEach(function (el) {
+              el.textContent = 'Purchase: ' + qtyUnit(p.qty_bought, p.inventory && p.inventory.kind) + ' ' +
+                (p.inventory ? productName(p.inventory) : '') + ' (' + money(p.total_cost) + (p.supplier ? ', ' + p.supplier : '') + ')';
+            });
+          });
+        });
+      }
 
       var from = h('input', { type: 'date', value: range.from || '' });
       var to = h('input', { type: 'date', value: range.to || '' });
@@ -1983,6 +2022,13 @@
           voids.map(function (v) {
             return [fmtDate(v.voided_at), voidSubject(v), v.snapshot && v.snapshot.created_at ? fmtDate(v.snapshot.created_at) : '\u2014',
               v.reason, v.voided_by];
+          }))),
+        card('Date changes (in period)', table(['Changed', 'What', 'From', 'To', 'Reason', 'By'],
+          changes.map(function (c) {
+            var what = h('span', {}, 'Purchase');
+            (changeWhat[c.entity_id] = changeWhat[c.entity_id] || []).push(what);
+            if (c.entity_type === 'purchase_void') what = h('div', {}, what, h('div', { class: 'muted' }, 'Date of its void'));
+            return [fmtDate(c.changed_at), what, fmtDate(c.old_at), fmtDate(c.new_at), c.reason, c.changed_by];
           })))
       );
     });

@@ -378,11 +378,20 @@ begin
 end;
 $$;
 
+-- created_at on a purchase is the date the stock was received (can be dated back);
+-- entered_at is when it was typed in (NULL on older rows = created_at).
+-- entry_id links the purchase to its ledger entry so both move together if the date is corrected.
+alter table public.purchases add column if not exists entered_at timestamptz;
+alter table public.purchases alter column entered_at set default now();
+alter table public.purchases add column if not exists entry_id uuid references public.accounting_entries(id);
+
+drop function if exists public.record_purchase(uuid, numeric, numeric, text);
 create or replace function public.record_purchase(
   p_product_id uuid,
   p_qty numeric,
   p_unit_cost numeric,
-  p_supplier text default null
+  p_supplier text default null,
+  p_received_on date default null
 )
 returns public.purchases
 language plpgsql
@@ -392,12 +401,20 @@ as $$
 declare
   v_inv public.inventory%rowtype;
   v_purchase public.purchases%rowtype;
+  v_entry_id uuid;
   v_new_cost numeric(12,2);
+  v_today date := (now() at time zone 'Africa/Harare')::date;
+  v_at timestamptz;
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
   p_qty := round(p_qty, 2);
   if p_qty is null or p_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
   if p_unit_cost is null or p_unit_cost < 0 then raise exception 'Cost cannot be negative'; end if;
+  if p_received_on > v_today then raise exception 'The date received cannot be in the future'; end if;
+  if p_received_on < v_today - 366 then raise exception 'The date received can be at most a year ago'; end if;
+  -- an earlier date is booked at midday Harare time on that day
+  v_at := case when p_received_on is null or p_received_on = v_today then now()
+               else (p_received_on + time '12:00') at time zone 'Africa/Harare' end;
 
   select * into v_inv from public.inventory where id = p_product_id for update;
   if not found then raise exception 'Product not found'; end if;
@@ -410,12 +427,14 @@ begin
      set stock_on_hand = stock_on_hand + p_qty, unit_cost = v_new_cost, updated_at = now()
    where id = p_product_id;
 
-  insert into public.purchases (product_id, qty_bought, unit_cost, total_cost, supplier)
-  values (p_product_id, p_qty, p_unit_cost, round(p_qty * p_unit_cost, 2), nullif(trim(p_supplier), ''))
-  returning * into v_purchase;
+  insert into public.accounting_entries (entry_type, amount, description, created_at)
+  values ('purchase', -round(p_qty * p_unit_cost, 2),
+          format('Purchase: %s x %s @ %s', p_qty, public.product_label(v_inv.product_name, v_inv.colour), round(p_unit_cost, 2)), v_at)
+  returning id into v_entry_id;
 
-  insert into public.accounting_entries (entry_type, amount, description)
-  values ('purchase', -v_purchase.total_cost, format('Purchase: %s x %s @ %s', p_qty, public.product_label(v_inv.product_name, v_inv.colour), round(p_unit_cost, 2)));
+  insert into public.purchases (product_id, qty_bought, unit_cost, total_cost, supplier, created_at, entry_id)
+  values (p_product_id, p_qty, p_unit_cost, round(p_qty * p_unit_cost, 2), nullif(trim(p_supplier), ''), v_at, v_entry_id)
+  returning * into v_purchase;
 
   return v_purchase;
 end;
@@ -1096,7 +1115,7 @@ $$;
 -- ---------------------------------------------------------------------------
 revoke all on function public.record_sale(uuid, numeric, numeric, text, uuid, text) from public, anon;
 revoke all on function public.record_sale_receipt(jsonb, text, text, text) from public, anon;
-revoke all on function public.record_purchase(uuid, numeric, numeric, text) from public, anon;
+revoke all on function public.record_purchase(uuid, numeric, numeric, text, date) from public, anon;
 revoke all on function public.record_adjustment(uuid, text, numeric, text) from public, anon;
 revoke all on function public.record_expense(text, numeric, text, text, date, text) from public, anon;
 revoke all on function public.accounting_report(timestamptz, timestamptz) from public, anon;
@@ -1113,7 +1132,7 @@ revoke all on function public.issue_job_material(uuid) from public, anon, authen
 
 grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid, text) to authenticated;
 grant execute on function public.record_sale_receipt(jsonb, text, text, text) to authenticated;
-grant execute on function public.record_purchase(uuid, numeric, numeric, text) to authenticated;
+grant execute on function public.record_purchase(uuid, numeric, numeric, text, date) to authenticated;
 grant execute on function public.record_adjustment(uuid, text, numeric, text) to authenticated;
 grant execute on function public.record_expense(text, numeric, text, text, date, text) to authenticated;
 grant execute on function public.accounting_report(timestamptz, timestamptz) to authenticated;
@@ -1710,6 +1729,10 @@ declare
   v_posted numeric := 0;
   v_count integer := 0;
   v_label text;
+  -- stock and charges are dated on the invoice date when it is a sensible date
+  v_dated date := case when p_invoice_date between (now() at time zone 'Africa/Harare')::date - 366
+                                               and (now() at time zone 'Africa/Harare')::date
+                       then p_invoice_date end;
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
   if v_supplier = '' then raise exception 'Supplier is required'; end if;
@@ -1744,13 +1767,13 @@ begin
       if v_qty is null or v_qty <= 0 then raise exception 'Quantity for "%" must be greater than zero', v_desc; end if;
       if v_amt is null or v_amt < 0 then raise exception 'Amount for "%" cannot be negative', v_desc; end if;
       -- unit cost is left unrounded so the purchase total matches the invoice line exactly
-      v_purchase := public.record_purchase(v_product, v_qty, v_amt / v_qty, v_supplier);
+      v_purchase := public.record_purchase(v_product, v_qty, v_amt / v_qty, v_supplier, v_dated);
       update public.purchases set invoice_id = v_id where id = v_purchase.id;
     elsif v_target = 'expense' then
       v_product := null;
       if v_amt is null or v_amt <= 0 then raise exception 'Amount for "%" must be greater than zero', v_desc; end if;
       v_entry := public.record_expense('expense', v_amt, left(coalesce(nullif(v_desc, ''), 'Invoice charge') || ' (' || v_label || ')', 300),
-                                       coalesce(nullif(v_line ->> 'category', ''), 'other'));
+                                       coalesce(nullif(v_line ->> 'category', ''), 'other'), v_dated);
       update public.accounting_entries set invoice_id = v_id where id = v_entry.id;
     elsif v_target = 'skip' then
       v_product := null;
@@ -2004,3 +2027,75 @@ revoke all on function public.expense_breakdown(timestamptz, timestamptz) from p
 grant execute on function public.pay_wages(text, text, jsonb) to authenticated;
 grant execute on function public.void_expense(uuid, text) to authenticated;
 grant execute on function public.expense_breakdown(timestamptz, timestamptz) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Date corrections. A purchase entered on the wrong day (or entered late) can
+-- be moved to the day the stock was received. Stock, cost and amounts do not
+-- change; the purchase and its ledger entry move together and the change is
+-- logged in date_changes (who, when, from, to, why).
+-- ---------------------------------------------------------------------------
+create table if not exists public.date_changes (
+  id uuid primary key default gen_random_uuid(),
+  entity_type text not null check (entity_type in ('purchase', 'purchase_void')),
+  entity_id uuid not null,
+  old_at timestamptz not null,
+  new_at timestamptz not null,
+  reason text not null check (char_length(trim(reason)) between 5 and 500),
+  changed_by text not null,
+  changed_at timestamptz not null default now()
+);
+create index if not exists idx_date_changes_changed on public.date_changes(changed_at desc);
+alter table public.date_changes drop constraint if exists date_changes_entity_type_check;
+alter table public.date_changes add constraint date_changes_entity_type_check check (entity_type in ('purchase', 'purchase_void'));
+alter table public.date_changes enable row level security;
+drop policy if exists "Admins read date changes" on public.date_changes;
+create policy "Admins read date changes" on public.date_changes for select to authenticated using (public.is_admin());
+
+create or replace function public.set_purchase_date(p_purchase_id uuid, p_received_on date, p_reason text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_p public.purchases%rowtype;
+  v_reason text := trim(p_reason);
+  v_today date := (now() at time zone 'Africa/Harare')::date;
+  v_entry uuid;
+  v_at timestamptz;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+  if p_received_on is null or p_received_on > v_today then raise exception 'Choose a date that is not in the future'; end if;
+  if p_received_on < v_today - 366 then raise exception 'The date received can be at most a year ago'; end if;
+
+  select * into v_p from public.purchases where id = p_purchase_id for update;
+  if not found then raise exception 'Purchase not found'; end if;
+  if v_p.voided_at is not null then raise exception 'A voided purchase cannot be re-dated'; end if;
+  v_at := (p_received_on + time '12:00') at time zone 'Africa/Harare';
+  if v_at = v_p.created_at then return; end if;
+
+  -- Older purchases have no entry_id: their ledger entry was written in the same
+  -- transaction, so it has the same timestamp, amount and quantity.
+  v_entry := v_p.entry_id;
+  if v_entry is null then
+    select e.id into v_entry
+      from public.accounting_entries e
+     where e.entry_type = 'purchase' and e.created_at = v_p.created_at and e.amount = -v_p.total_cost
+       and e.description like 'Purchase: ' || v_p.qty_bought || ' x %'
+       and not exists (select 1 from public.purchases o where o.entry_id = e.id)
+     limit 1;
+  end if;
+
+  update public.purchases set created_at = v_at, entry_id = coalesce(entry_id, v_entry) where id = v_p.id;
+  if v_entry is not null then
+    update public.accounting_entries set created_at = v_at where id = v_entry;
+  end if;
+
+  insert into public.date_changes (entity_type, entity_id, old_at, new_at, reason, changed_by)
+  values ('purchase', v_p.id, v_p.created_at, v_at, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'));
+end;
+$$;
+
+revoke all on function public.set_purchase_date(uuid, date, text) from public, anon;
+grant execute on function public.set_purchase_date(uuid, date, text) to authenticated;

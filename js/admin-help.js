@@ -236,8 +236,13 @@ window.TACOA_HELP = {
       { title: 'Receive a delivery', steps: [
         'Choose the **Product**.',
         'Enter how much arrived: sqm for glass, number of lengths for profiles, number of pieces for accessories.',
-        'Enter the cost (per sqm, per length or each) and the **Supplier**.',
+        'Enter the cost (per sqm, per length or each), the **Supplier** and the **Date received** (the day the stock arrived).',
         'Press **Receive stock**.'
+      ] },
+      { title: 'Fix the date of a delivery', steps: [
+        'Find it in **Purchase history** and press **Change date**.',
+        'Choose the **Date received**, type the reason and press **Change date**. Stock, cost and amounts stay the same; it only moves to the right month.',
+        'Scanned supplier invoices are dated on the invoice date automatically.'
       ] },
       { title: 'Fix a wrong delivery', steps: [
         'Find it in **Purchase history**, press **Void** and type the reason, then enter it again correctly.',
@@ -296,7 +301,7 @@ window.TACOA_HELP = {
       ] }
     ],
     tips: [
-      'The **Ledger** lists every money entry in the period. The **Voids log** shows everything that was voided, when, by whom and why.',
+      'The **Ledger** lists every money entry in the period. The **Voids log** shows everything that was voided, and **Date changes** every purchase moved to another date: when, by whom and why.',
       'Stock bought is shown below the table. It only becomes a cost when the stock is sold.'
     ]
   },

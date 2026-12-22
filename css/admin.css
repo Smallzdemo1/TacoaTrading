@@ -148,6 +148,8 @@ tr.voided td:not(:last-child) { text-decoration: line-through; }
 .void-dialog .void-details { margin: 0 0 6px; padding-left: 18px; }
 .void-dialog .field { margin-top: 14px; }
 .void-dialog .form-error { margin-top: 10px; }
+.plain-dialog { width: min(640px, 94vw); }
+.plain-dialog h3 { color: var(--primary-dark); }
 
 /* Toast */
 .toast {

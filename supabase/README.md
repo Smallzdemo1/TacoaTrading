@@ -81,6 +81,15 @@ Open `admin.html` and sign in.
 supabase functions deploy submit-application
 ```
 
+**Scanning supplier invoices.** Purchases tab > Scan a supplier invoice. The photo or PDF is uploaded to the private `invoices` storage bucket and the `scan-invoice` function sends it, with the product list, to OpenAI, which returns the supplier, invoice number, date, totals and every line with a suggested product (or "expense" for transport, labour and other charges). The admin checks and corrects every line (product, quantity in sheets/sqm, lengths/metres or pieces, amount, and whether tax is added to the stock cost, recorded as an expense or left out) and presses Confirm & record. Only then does `post_supplier_invoice` record everything in one transaction, using the normal purchase and expense functions, and save it in `supplier_invoices` with a link to the file. The same invoice number from the same supplier can't be entered twice. Each confirmed line is remembered per supplier in `supplier_item_aliases`, so the next invoice from that supplier is matched the same way. A whole invoice can be voided (Supplier invoices > Void), which voids its purchases and reverses its expenses. Setup: create an API key at platform.openai.com (with billing enabled), re-run `admin.sql`, then:
+
+```bash
+supabase secrets set OPENAI_API_KEY=sk-...
+supabase functions deploy scan-invoice
+```
+
+The model defaults to `gpt-5.4-mini` (a few cents per invoice); set the `OPENAI_MODEL` secret to use another OpenAI model that reads images and PDFs. Invoice images are sent to OpenAI to be read.
+
 **Admin app and alerts.** The admin is an installable app (`admin.webmanifest`, `admin-sw.js` scoped to `/admin`, icons in `assets/icons/`). Install it from the browser's install button (Android/Windows/Mac) or Safari's Share > Add to Home Screen (iPhone/iPad, iOS 16.4+). "Turn on alerts" stores the device's web-push subscription in `push_subscriptions`; `submit-quote` then sends a push to every device for each new enquiry (secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; the public key is also in `js/supabase-config.js`). While the admin is open, new enquiries also arrive live (Supabase Realtime on `leads`) with a sound, and the count of "new" enquiries shows on the Enquiries tab and app icon. Signing out turns alerts off on that device.
 
 ## 7) Useful tables for the business
@@ -91,7 +100,8 @@ supabase functions deploy submit-application
 - `sales` — inventory sold
 - `stock_adjustments` — breakages, losses, returns
 - `accounting_entries` — ledger-style accounting tracking
-- `voids` — audit log of voided purchases, receipts, adjustments and job payments (reason, who, when, snapshot)
+- `voids` — audit log of voided purchases, receipts, adjustments, job payments and supplier invoices (reason, who, when, snapshot)
+- `supplier_invoices`, `supplier_item_aliases` — scanned supplier invoices (files in the private `invoices` storage bucket) and how each supplier's wording maps to products
 - `jobs`, `job_lines`, `job_materials`, `job_payments` — fabrication jobs, what the customer pays for, stock used, and payments received
 - `vacancies`, `job_applications` — careers page vacancies and the applications received (documents in the private `applications` storage bucket)
 

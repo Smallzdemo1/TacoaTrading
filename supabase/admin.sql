@@ -1583,3 +1583,232 @@ end;
 $$;
 revoke all on function public.save_setting(text, text) from public, anon;
 grant execute on function public.save_setting(text, text) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Supplier invoices (Purchases tab > Scan a supplier invoice). The admin
+-- uploads a photo or PDF to the private "invoices" bucket; the scan-invoice
+-- edge function reads it with OpenAI and suggests where each line goes.
+-- Nothing is recorded until the admin checks the lines and confirms, which
+-- calls post_supplier_invoice: stock lines go through record_purchase and
+-- other charges through record_expense, all in one transaction.
+-- supplier_item_aliases remembers how each supplier words each item, so the
+-- next invoice from that supplier is matched the same way.
+-- ---------------------------------------------------------------------------
+create table if not exists public.supplier_invoices (
+  id uuid primary key default gen_random_uuid(),
+  supplier text not null,
+  invoice_no text,
+  invoice_date date,
+  invoice_total numeric(12,2),
+  posted_amount numeric(12,2) not null default 0,
+  file_path text,
+  file_name text,
+  created_by text,
+  created_at timestamptz not null default now(),
+  voided_at timestamptz,
+  void_id uuid references public.voids(id)
+);
+create index if not exists idx_supplier_invoices_created on public.supplier_invoices(created_at desc);
+-- the same supplier invoice number can be entered only once (unless voided)
+create unique index if not exists supplier_invoices_no_unique on public.supplier_invoices (lower(supplier), lower(invoice_no))
+  where invoice_no is not null and voided_at is null;
+alter table public.supplier_invoices enable row level security;
+drop policy if exists "Admins read supplier invoices" on public.supplier_invoices;
+create policy "Admins read supplier invoices" on public.supplier_invoices for select to authenticated using (public.is_admin());
+
+alter table public.purchases add column if not exists invoice_id uuid references public.supplier_invoices(id);
+alter table public.accounting_entries add column if not exists invoice_id uuid references public.supplier_invoices(id);
+create index if not exists idx_purchases_invoice on public.purchases(invoice_id) where invoice_id is not null;
+create index if not exists idx_accounting_invoice on public.accounting_entries(invoice_id) where invoice_id is not null;
+
+alter table public.voids drop constraint if exists voids_entity_type_check;
+alter table public.voids add constraint voids_entity_type_check
+  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment', 'product', 'supplier_invoice'));
+
+-- "CLR FLT 6mm 2440x1830" -> "clr flt 6mm 2440x1830". scan-invoice uses the same rule.
+create or replace function public.alias_key(p text)
+returns text
+language sql
+immutable
+as $$
+  select trim(regexp_replace(lower(coalesce(p, '')), '[^a-z0-9]+', ' ', 'g'));
+$$;
+
+create table if not exists public.supplier_item_aliases (
+  supplier_key text not null,
+  item_key text not null,
+  target text not null check (target in ('stock', 'expense', 'skip')),
+  product_id uuid references public.inventory(id) on delete cascade,
+  uses integer not null default 1,
+  updated_at timestamptz not null default now(),
+  primary key (supplier_key, item_key),
+  check ((target = 'stock') = (product_id is not null))
+);
+alter table public.supplier_item_aliases enable row level security;
+drop policy if exists "Admins read supplier aliases" on public.supplier_item_aliases;
+create policy "Admins read supplier aliases" on public.supplier_item_aliases for select to authenticated using (public.is_admin());
+
+-- p_lines: [{ "description": text, "target": "stock" | "expense" | "skip",
+--             "product_id": uuid (stock), "qty": stock units (stock), "amount": line cost in $ }]
+create or replace function public.post_supplier_invoice(
+  p_supplier text,
+  p_invoice_no text,
+  p_invoice_date date,
+  p_invoice_total numeric,
+  p_file_path text,
+  p_file_name text,
+  p_lines jsonb
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_supplier text := left(trim(coalesce(p_supplier, '')), 120);
+  v_no text := left(nullif(trim(p_invoice_no), ''), 60);
+  v_id uuid;
+  v_line jsonb;
+  v_target text;
+  v_desc text;
+  v_qty numeric;
+  v_amt numeric;
+  v_product uuid;
+  v_purchase public.purchases%rowtype;
+  v_entry public.accounting_entries%rowtype;
+  v_posted numeric := 0;
+  v_count integer := 0;
+  v_label text;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_supplier = '' then raise exception 'Supplier is required'; end if;
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0 then
+    raise exception 'The invoice has no lines';
+  end if;
+  if p_file_path is not null and p_file_path !~ '^[0-9a-f-]{36}/[A-Za-z0-9._-]{1,120}$' then
+    raise exception 'Invalid invoice file';
+  end if;
+  if v_no is not null and exists (
+    select 1 from public.supplier_invoices
+     where lower(supplier) = lower(v_supplier) and lower(invoice_no) = lower(v_no) and voided_at is null) then
+    raise exception 'Invoice % from % has already been entered', v_no, v_supplier;
+  end if;
+
+  insert into public.supplier_invoices (supplier, invoice_no, invoice_date, invoice_total, file_path, file_name, created_by)
+  values (v_supplier, v_no, p_invoice_date, round(p_invoice_total, 2), p_file_path, left(p_file_name, 200),
+          coalesce(auth.jwt() ->> 'email', 'unknown'))
+  returning id into v_id;
+
+  v_label := v_supplier || coalesce(' invoice ' || v_no, ' invoice');
+
+  for v_line in select value from jsonb_array_elements(p_lines) loop
+    v_target := v_line ->> 'target';
+    v_desc := left(trim(coalesce(v_line ->> 'description', '')), 200);
+    v_amt := round((v_line ->> 'amount')::numeric, 2);
+
+    if v_target = 'stock' then
+      v_product := (v_line ->> 'product_id')::uuid;
+      v_qty := round((v_line ->> 'qty')::numeric, 2);
+      if v_product is null then raise exception 'Choose a product for "%"', v_desc; end if;
+      if v_qty is null or v_qty <= 0 then raise exception 'Quantity for "%" must be greater than zero', v_desc; end if;
+      if v_amt is null or v_amt < 0 then raise exception 'Amount for "%" cannot be negative', v_desc; end if;
+      -- unit cost is left unrounded so the purchase total matches the invoice line exactly
+      v_purchase := public.record_purchase(v_product, v_qty, v_amt / v_qty, v_supplier);
+      update public.purchases set invoice_id = v_id where id = v_purchase.id;
+    elsif v_target = 'expense' then
+      v_product := null;
+      if v_amt is null or v_amt <= 0 then raise exception 'Amount for "%" must be greater than zero', v_desc; end if;
+      v_entry := public.record_expense('expense', v_amt, left(coalesce(nullif(v_desc, ''), 'Invoice charge') || ' (' || v_label || ')', 300));
+      update public.accounting_entries set invoice_id = v_id where id = v_entry.id;
+    elsif v_target = 'skip' then
+      v_product := null;
+      v_amt := 0;
+    else
+      raise exception 'Invalid line type for "%"', v_desc;
+    end if;
+
+    if v_target <> 'skip' then
+      v_posted := v_posted + v_amt;
+      v_count := v_count + 1;
+    end if;
+
+    -- remember this supplier's wording for next time
+    if public.alias_key(v_desc) <> '' then
+      insert into public.supplier_item_aliases (supplier_key, item_key, target, product_id)
+      values (public.alias_key(v_supplier), public.alias_key(v_desc), v_target, v_product)
+      on conflict (supplier_key, item_key) do update
+        set target = excluded.target, product_id = excluded.product_id,
+            uses = public.supplier_item_aliases.uses + 1, updated_at = now();
+    end if;
+  end loop;
+
+  if v_count = 0 then raise exception 'Nothing to record: every line is set to Leave out'; end if;
+
+  update public.supplier_invoices set posted_amount = v_posted where id = v_id;
+  return v_id;
+end;
+$$;
+
+-- Voids every purchase and expense the invoice created (the invoice can then be scanned again).
+create or replace function public.void_supplier_invoice(p_invoice_id uuid, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_inv public.supplier_invoices%rowtype;
+  v_reason text := trim(p_reason);
+  v_void public.voids%rowtype;
+  v_purchase_id uuid;
+  v_entry public.accounting_entries%rowtype;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_inv from public.supplier_invoices where id = p_invoice_id for update;
+  if not found then raise exception 'Invoice not found'; end if;
+  if v_inv.voided_at is not null then raise exception 'This invoice is already voided'; end if;
+
+  for v_purchase_id in select id from public.purchases where invoice_id = v_inv.id and voided_at is null loop
+    perform public.void_purchase(v_purchase_id, v_reason);
+  end loop;
+
+  -- original expense lines are negative; their reversals (positive) are linked to the invoice too
+  for v_entry in select * from public.accounting_entries where invoice_id = v_inv.id and entry_type = 'expense' and amount < 0 loop
+    insert into public.accounting_entries (entry_type, amount, description, invoice_id)
+    values ('expense', -v_entry.amount, left('VOID ' || v_entry.description || '. Reason: ' || v_reason, 500), v_inv.id);
+  end loop;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('supplier_invoice', v_inv.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'), to_jsonb(v_inv))
+  returning * into v_void;
+
+  update public.supplier_invoices set voided_at = v_void.voided_at, void_id = v_void.id where id = v_inv.id;
+  return v_void.id;
+end;
+$$;
+
+revoke all on function public.post_supplier_invoice(text, text, date, numeric, text, text, jsonb) from public, anon;
+revoke all on function public.void_supplier_invoice(uuid, text) from public, anon;
+grant execute on function public.post_supplier_invoice(text, text, date, numeric, text, text, jsonb) to authenticated;
+grant execute on function public.void_supplier_invoice(uuid, text) to authenticated;
+
+-- Private bucket for invoice photos and PDFs (10 MB each). Admins upload and
+-- read them (signed links); the scan-invoice function reads them as service role.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('invoices', 'invoices', false, 10485760, array['application/pdf', 'image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do update
+  set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Admins upload invoice files" on storage.objects;
+drop policy if exists "Admins read invoice files" on storage.objects;
+drop policy if exists "Admins delete invoice files" on storage.objects;
+create policy "Admins upload invoice files" on storage.objects for insert to authenticated
+  with check (bucket_id = 'invoices' and public.is_admin());
+create policy "Admins read invoice files" on storage.objects for select to authenticated
+  using (bucket_id = 'invoices' and public.is_admin());
+-- only uploads that were never posted (a cancelled scan); posted originals are kept for audit
+create policy "Admins delete invoice files" on storage.objects for delete to authenticated
+  using (bucket_id = 'invoices' and public.is_admin()
+         and not exists (select 1 from public.supplier_invoices si where si.file_path = storage.objects.name));

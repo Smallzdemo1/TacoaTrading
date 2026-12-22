@@ -1063,6 +1063,542 @@
     });
   }
 
+  // ------------------------------------------------------- supplier invoices
+  // Scan a supplier invoice: the file goes to the private "invoices" bucket, the
+  // scan-invoice edge function reads it with OpenAI and suggests where each line
+  // goes, and nothing is recorded until the admin checks every line and confirms
+  // (post_supplier_invoice). The draft survives switching tabs.
+
+  var invoiceDraft = null;
+  var invoiceLimit = 20;
+  var INVOICE_TYPES = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+  var INVOICE_UNITS = { sheet: 'Whole sheets', sqm: 'Square metres', length: 'Full lengths', metre: 'Metres', piece: 'Pieces' };
+  var MATCH_BADGES = {
+    learned: ['Matched before', ''], high: ['Good match', ''], medium: ['Please check', 'warn'],
+    low: ['Unsure, check', 'bad'], none: ['No match', 'bad']
+  };
+  var TAX_MODES = { spread: 'Add to the stock cost', expense: 'Record as an expense', ignore: 'Leave out (claimed back)' };
+
+  function numOrNull(v) {
+    if (v === null || v === undefined || v === '') return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+  function plainDate(d) { return d ? new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { dateStyle: 'medium' }) : ''; }
+
+  // Photos become a JPEG of at most 2000 px: a smaller upload, and iPhone HEIC photos become readable.
+  function prepareInvoiceFile(file) {
+    if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name) || !/^image\//.test(file.type) || !window.createImageBitmap) {
+      return Promise.resolve(file);
+    }
+    return createImageBitmap(file).then(function (img) {
+      var scale = Math.min(1, 2000 / Math.max(img.width, img.height));
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return new Promise(function (resolve) { canvas.toBlob(resolve, 'image/jpeg', 0.85); });
+    }).then(function (blob) {
+      return blob ? new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' }) : file;
+    }).catch(function () { return file; });
+  }
+
+  // "<uuid>/<safe-name>.<ext>", the shape post_supplier_invoice and scan-invoice accept.
+  function invoicePath(file) {
+    var parts = String(file.name).split('.');
+    var ext = parts.length > 1 ? parts.pop().toLowerCase() : '';
+    var base = parts.join('.').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'invoice';
+    return crypto.randomUUID() + '/' + base + '.' + ext;
+  }
+
+  function scanInvoice(file, status) {
+    return prepareInvoiceFile(file).then(function (f) {
+      var ext = String(f.name).split('.').pop().toLowerCase();
+      if (!INVOICE_TYPES[ext]) throw new Error('Choose a PDF or a photo (JPG, PNG or WebP).');
+      if (f.size > 10 * 1048576) throw new Error('The file is larger than 10 MB.');
+      var path = invoicePath(f);
+      status.textContent = 'Uploading\u2026';
+      return db.storage.from('invoices').upload(path, f, { contentType: INVOICE_TYPES[ext] }).then(function (r) {
+        if (r.error) throw r.error;
+        status.textContent = 'Reading the invoice\u2026 this can take up to a minute.';
+        return invokeFn('scan-invoice', { path: path }).catch(function (err) {
+          db.storage.from('invoices').remove([path]);
+          throw err;
+        });
+      }).then(function (res) {
+        invoiceDraft = makeInvoiceDraft(res, path, file.name);
+        return checkInvoiceDuplicate(invoiceDraft);
+      });
+    });
+  }
+
+  function makeInvoiceDraft(res, path, fileName) {
+    var inv = res.invoice || {};
+    return {
+      file_path: path,
+      file_name: fileName,
+      supplier: inv.supplier || '',
+      invoice_no: inv.invoice_no || '',
+      invoice_date: inv.invoice_date || '',
+      currency: inv.currency || '',
+      total: numOrNull(inv.total),
+      tax: numOrNull(inv.tax) || 0,
+      taxMode: 'spread',
+      notes: inv.notes || '',
+      duplicate: null,
+      lines: (res.lines || []).map(function (l) {
+        var amount = numOrNull(l.line_total);
+        if (amount === null && numOrNull(l.quantity) !== null && numOrNull(l.unit_price) !== null) amount = round2(l.quantity * l.unit_price);
+        var line = {
+          description: l.description || '',
+          target: ['stock', 'expense', 'skip'].indexOf(l.target) > -1 ? l.target : 'stock',
+          product_id: l.product_id || '',
+          qty: numOrNull(l.quantity),
+          unit: l.unit,
+          amount: amount,
+          confidence: l.confidence,
+          sheet_w: numOrNull(l.sheet_width_mm),
+          sheet_h: numOrNull(l.sheet_height_mm),
+          length_mm: numOrNull(l.length_mm)
+        };
+        fitInvoiceUnit(line);
+        return line;
+      })
+    };
+  }
+
+  function checkInvoiceDuplicate(d) {
+    d.duplicate = null;
+    var no = d.invoice_no.trim();
+    if (!no || !d.supplier.trim()) return Promise.resolve();
+    return db.from('supplier_invoices').select('supplier, created_at')
+      .ilike('invoice_no', no.replace(/[\\%_]/g, '\\$&')).is('voided_at', null)
+      .then(function (r) {
+        d.duplicate = (r.data || []).filter(function (s) { return s.supplier.toLowerCase() === d.supplier.trim().toLowerCase(); })[0] || null;
+      });
+  }
+
+  function lineLength(line, p) { return Number(line.length_mm) > 0 ? Number(line.length_mm) : Number(p.length_mm) || 0; }
+
+  // Keeps the "counted in" unit valid for the chosen product's type.
+  function fitInvoiceUnit(line) {
+    var p = line.target === 'stock' ? productById(line.product_id) : null;
+    if (!p) return;
+    var k = p.kind || 'glass';
+    var ok = k === 'glass' ? ['sheet', 'sqm'] : k === 'profile' ? ['length', 'metre'] : ['piece'];
+    if (ok.indexOf(line.unit) === -1) line.unit = k === 'glass' ? 'sheet' : k === 'profile' ? 'length' : 'piece';
+    if (line.unit === 'length' && !lineLength(line, p)) line.unit = 'metre';
+  }
+
+  // The line's quantity in stock units (sqm, metres or pieces).
+  function invoiceStock(line) {
+    var p = productById(line.product_id);
+    if (!p) return { error: 'Choose a product' };
+    var k = p.kind || 'glass';
+    var n = Number(line.qty);
+    if (!(n > 0)) return { error: 'Enter the quantity' };
+    if (k === 'accessory' && n !== Math.floor(n)) return { error: 'Accessories are counted in whole pieces' };
+    var qty = n;
+    if (line.unit === 'sheet') {
+      var own = Number(line.sheet_w) > 0 && Number(line.sheet_h) > 0;
+      qty = n * (own ? line.sheet_w * line.sheet_h : Number(p.sheet_width_mm) * Number(p.sheet_height_mm)) / 1e6;
+    } else if (line.unit === 'length') {
+      qty = n * lineLength(line, p) / 1000;
+    }
+    qty = round2(qty);
+    if (!(qty > 0)) return { error: 'That quantity is too small' };
+    return { p: p, kind: k, qty: qty };
+  }
+
+  // Turns the draft into post_supplier_invoice lines, spreading tax over the stock lines if chosen.
+  function buildInvoicePosting(d) {
+    if (!d.supplier.trim()) return { error: 'Enter the supplier.' };
+    var out = [], stockIdx = [], stockSum = 0;
+    for (var i = 0; i < d.lines.length; i++) {
+      var l = d.lines[i];
+      var name = l.description || 'line ' + (i + 1);
+      if (l.target === 'skip') { out.push({ description: l.description, target: 'skip', amount: 0 }); continue; }
+      var amt = numOrNull(l.amount);
+      if (amt === null || amt < 0) return { error: 'Enter the amount for "' + name + '".' };
+      if (l.target === 'expense') {
+        if (!(amt > 0)) return { error: 'The amount for "' + name + '" must be more than zero, or choose Leave out.' };
+        out.push({ description: l.description, target: 'expense', amount: round2(amt) });
+      } else {
+        var s = invoiceStock(l);
+        if (s.error) return { error: s.error + ' for "' + name + '".' };
+        stockIdx.push(out.length);
+        stockSum += amt;
+        out.push({ description: l.description, target: 'stock', product_id: s.p.id, qty: s.qty, amount: round2(amt) });
+      }
+    }
+    var tax = round2(Number(d.tax) || 0);
+    if (tax < 0) return { error: 'Tax cannot be negative.' };
+    if (tax > 0 && d.taxMode !== 'ignore') {
+      if (d.taxMode === 'spread' && stockSum > 0) {
+        var left = tax;
+        stockIdx.forEach(function (idx, j) {
+          var share = j === stockIdx.length - 1 ? left : round2(tax * out[idx].amount / stockSum);
+          out[idx].amount = round2(out[idx].amount + share);
+          left = round2(left - share);
+        });
+      } else {
+        out.push({ description: 'VAT / tax', target: 'expense', amount: tax });
+      }
+    }
+    if (!out.some(function (l) { return l.target !== 'skip'; })) return { error: 'Every line is set to Leave out, so there is nothing to record.' };
+    var recorded = round2(out.reduce(function (sum, l) { return sum + l.amount; }, 0));
+    return { lines: out, recorded: recorded };
+  }
+
+  function discardInvoiceDraft() {
+    if (!invoiceDraft) return;
+    db.storage.from('invoices').remove([invoiceDraft.file_path]);
+    invoiceDraft = null;
+  }
+
+  function postInvoice(d, btn) {
+    var post = buildInvoicePosting(d);
+    if (post.error) { toast(post.error, 'error'); return; }
+    var total = numOrNull(d.total);
+    if (total !== null && Math.abs(total - post.recorded) > 0.05 &&
+        !window.confirm('The lines add up to ' + money(post.recorded) + ' but the invoice total is ' + money(total) + '. Record anyway?')) return;
+    if (d.currency && d.currency !== 'USD' &&
+        !window.confirm('This invoice is in ' + d.currency + '. Everything is recorded in US dollars. Have you converted the amounts?')) return;
+    btn.disabled = true;
+    db.rpc('post_supplier_invoice', {
+      p_supplier: d.supplier.trim(),
+      p_invoice_no: d.invoice_no.trim() || null,
+      p_invoice_date: d.invoice_date || null,
+      p_invoice_total: total,
+      p_file_path: d.file_path,
+      p_file_name: d.file_name,
+      p_lines: post.lines
+    }).then(must).then(function () {
+      invoiceDraft = null;
+      var stock = post.lines.filter(function (l) { return l.target === 'stock'; }).length;
+      var exp = post.lines.filter(function (l) { return l.target === 'expense'; }).length;
+      toast('Invoice recorded: ' + stock + ' stock line' + (stock === 1 ? '' : 's') + ', ' + exp + ' expense' + (exp === 1 ? '' : 's') + '.', 'ok');
+      return showTab('purchases');
+    }).catch(function (err) {
+      toast((err && err.message) || 'Could not record the invoice.', 'error');
+      btn.disabled = false;
+    });
+  }
+
+  function invoiceScanCard() {
+    var input = h('input', { type: 'file', accept: 'application/pdf,image/*' });
+    var status = h('p', { class: 'hint', role: 'status' }, '');
+    var btn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Read invoice');
+    var form = h('form', { onsubmit: function (e) {
+      e.preventDefault();
+      var file = input.files && input.files[0];
+      if (!file) { toast('Choose the invoice photo or PDF first.', 'error'); return; }
+      btn.disabled = true;
+      input.disabled = true;
+      scanInvoice(file, status).then(function () {
+        if (current === 'purchases') return showTab('purchases');
+        toast('Invoice read. Open Purchases to check it.', 'ok');
+      }).catch(function (err) {
+        status.textContent = '';
+        toast((err && err.message) || 'The invoice could not be read.', 'error');
+        btn.disabled = false;
+        input.disabled = false;
+      });
+    } },
+      h('p', { class: 'hint', style: 'margin-top:0' }, 'Take a photo of a supplier invoice or choose its PDF. It is read automatically and you check every line before anything is recorded.'),
+      h('div', { class: 'form-grid' }, field('Invoice photo or PDF', input)),
+      h('div', { class: 'form-actions' }, btn),
+      status);
+    return card('Scan a supplier invoice', form);
+  }
+
+  function invoiceTargetSelect(line) {
+    var sel = h('select', { 'aria-label': 'Goes to' },
+      h('option', { value: '' }, 'Choose a product\u2026'),
+      Object.keys(KIND_GROUPS).map(function (k) {
+        var list = products.filter(function (p) { return (p.kind || 'glass') === k && !p.archived_at; });
+        if (!list.length) return null;
+        return h('optgroup', { label: KIND_GROUPS[k] }, list.map(function (p) { return h('option', { value: p.id }, productName(p)); }));
+      }),
+      h('optgroup', { label: 'Not stock' },
+        h('option', { value: 'expense' }, 'Expense (transport, labour\u2026)'),
+        h('option', { value: 'skip' }, 'Leave out')),
+      h('option', { value: 'new' }, '+ Add as a new product\u2026'));
+    sel.value = line.target === 'stock' ? (line.product_id || '') : line.target;
+    return sel;
+  }
+
+  // The scanned invoice: header, one editable row per line, totals and Confirm.
+  function invoiceReview(d) {
+    var box = h('section', { class: 'card' });
+
+    function draw() {
+      var supplier = h('input', { type: 'text', required: true, maxlength: 120, value: d.supplier });
+      var number = h('input', { type: 'text', maxlength: 60, value: d.invoice_no });
+      var date = h('input', { type: 'date', value: d.invoice_date });
+      var total = h('input', { type: 'number', min: '0', step: '0.01', value: d.total === null ? '' : d.total });
+      var tax = h('input', { type: 'number', min: '0', step: '0.01', value: d.tax || '' });
+      var taxMode = h('select', {}, Object.keys(TAX_MODES).map(function (k) { return h('option', { value: k }, TAX_MODES[k]); }));
+      taxMode.value = d.taxMode;
+      var dupNote = h('p', { class: 'form-error', role: 'alert', hidden: !d.duplicate },
+        d.duplicate ? 'This invoice number from ' + d.duplicate.supplier + ' was already entered on ' + fmtDate(d.duplicate.created_at) + '. It cannot be recorded twice.' : '');
+      var summary = h('div', { class: 'job-summary' });
+
+      function recheckDuplicate() {
+        checkInvoiceDuplicate(d).then(function () {
+          dupNote.hidden = !d.duplicate;
+          dupNote.textContent = d.duplicate ? 'This invoice number from ' + d.duplicate.supplier + ' was already entered on ' + fmtDate(d.duplicate.created_at) + '. It cannot be recorded twice.' : '';
+        });
+      }
+      supplier.addEventListener('input', function () { d.supplier = supplier.value; });
+      supplier.addEventListener('change', recheckDuplicate);
+      number.addEventListener('input', function () { d.invoice_no = number.value; });
+      number.addEventListener('change', recheckDuplicate);
+      date.addEventListener('change', function () { d.invoice_date = date.value; });
+      total.addEventListener('input', function () { d.total = numOrNull(total.value); updateSummary(); });
+      tax.addEventListener('input', function () { d.tax = numOrNull(tax.value) || 0; updateAll(); });
+      taxMode.addEventListener('change', function () { d.taxMode = taxMode.value; updateAll(); });
+
+      var results = [];
+      // Share of the tax added to each $1 of stock when tax goes into the stock cost.
+      function taxFactor() {
+        if (d.taxMode !== 'spread' || !(Number(d.tax) > 0)) return 0;
+        var sum = d.lines.reduce(function (s, l) { return s + (l.target === 'stock' ? Number(l.amount) || 0 : 0); }, 0);
+        return sum > 0 ? Number(d.tax) / sum : 0;
+      }
+      function lineResult(i) {
+        var l = d.lines[i];
+        if (l.target === 'skip') return h('span', { class: 'muted' }, 'Not recorded');
+        if (l.target === 'expense') return h('span', {}, 'Expense in Accounting');
+        var s = invoiceStock(l);
+        if (s.error) return h('span', { class: 'neg' }, s.error);
+        var amt = numOrNull(l.amount);
+        var f = taxFactor();
+        return h('span', {}, '+ ' + qtyUnit(s.qty, s.kind) + ' to stock' +
+          (amt !== null && amt >= 0 ? ' at ' + priceUnit(round2(amt * (1 + f) / s.qty), s.kind) + (f ? ' incl. tax' : '') : ''));
+      }
+      function updateLine(i) { results[i].replaceChildren(lineResult(i)); updateSummary(); }
+      function updateAll() { results.forEach(function (r, i) { r.replaceChildren(lineResult(i)); }); updateSummary(); }
+
+      function updateSummary() {
+        var post = buildInvoicePosting(d);
+        var t = numOrNull(d.total);
+        var taxAmt = round2(Number(d.tax) || 0);
+        var bits = [];
+        if (post.error) {
+          bits.push(h('div', { class: 'neg' }, post.error));
+        } else {
+          bits.push(h('div', {}, h('strong', {}, 'To record: ' + money(post.recorded)),
+            taxAmt > 0 ? ' (tax ' + money(taxAmt) + ': ' + TAX_MODES[d.taxMode].toLowerCase() + ')' : ''));
+          if (t !== null) {
+            var diff = round2(t - post.recorded);
+            bits.push(Math.abs(diff) > 0.05
+              ? h('div', { class: 'neg' }, 'Invoice total is ' + money(t) + ', a difference of ' + money(diff) + '. Check the amounts, the tax and any lines left out.')
+              : h('div', { class: 'pos' }, 'Matches the invoice total of ' + money(t) + '.'));
+          }
+        }
+        summary.replaceChildren.apply(summary, bits);
+      }
+
+      var rows = d.lines.map(function (l, i) {
+        var badge = MATCH_BADGES[l.confidence];
+        var target = invoiceTargetSelect(l);
+        target.addEventListener('change', function () {
+          if (target.value === 'new') {
+            target.value = l.target === 'stock' ? (l.product_id || '') : l.target;
+            quickAddProduct(l, draw);
+            return;
+          }
+          if (target.value === 'expense' || target.value === 'skip') { l.target = target.value; l.product_id = ''; }
+          else { l.target = 'stock'; l.product_id = target.value; }
+          l.confidence = null;
+          fitInvoiceUnit(l);
+          draw();
+        });
+
+        var p = l.target === 'stock' ? productById(l.product_id) : null;
+        var k = p ? p.kind || 'glass' : null;
+        var qty = h('input', { type: 'number', min: '0', step: k === 'accessory' ? '1' : 'any', value: l.qty === null ? '' : l.qty, 'aria-label': 'Quantity' });
+        qty.addEventListener('input', function () { l.qty = numOrNull(qty.value); updateLine(i); });
+        var unitSel = null;
+        if (p) {
+          var units = k === 'glass' ? ['sheet', 'sqm'] : k === 'profile' ? (lineLength(l, p) ? ['length', 'metre'] : ['metre']) : ['piece'];
+          unitSel = h('select', { 'aria-label': 'Counted in' }, units.map(function (u) {
+            var label = INVOICE_UNITS[u];
+            if (u === 'sheet') {
+              var own = l.sheet_w > 0 && l.sheet_h > 0;
+              label += ' (' + (own ? l.sheet_w + ' x ' + l.sheet_h : p.sheet_width_mm + ' x ' + p.sheet_height_mm) + ' mm)';
+            }
+            if (u === 'length') label += ' (' + lineLength(l, p) + ' mm)';
+            return h('option', { value: u }, label);
+          }));
+          unitSel.value = l.unit;
+          unitSel.addEventListener('change', function () { l.unit = unitSel.value; updateLine(i); });
+        }
+        var amount = h('input', { type: 'number', min: '0', step: '0.01', value: l.amount === null ? '' : l.amount, 'aria-label': 'Amount' });
+        amount.addEventListener('input', function () { l.amount = numOrNull(amount.value); updateAll(); });
+        results[i] = h('div', {}, lineResult(i));
+
+        return [
+          h('div', {}, l.description || h('span', { class: 'muted' }, '(no description)'),
+            badge ? h('div', {}, h('span', { class: 'badge ' + badge[1] }, badge[0])) : null),
+          target,
+          p ? qty : h('span', { class: 'muted' }, '\u2014'),
+          unitSel || h('span', { class: 'muted' }, '\u2014'),
+          l.target === 'skip' ? h('span', { class: 'muted' }, '\u2014') : amount,
+          results[i]
+        ];
+      });
+
+      var confirmBtn = h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { postInvoice(d, confirmBtn); } }, 'Confirm & record');
+
+      box.replaceChildren.apply(box, [
+        h('h3', {}, 'Check the scanned invoice'),
+        h('p', { class: 'hint', style: 'margin-top:0' }, 'Nothing has been recorded yet. Check each line against the invoice ',
+          h('a', { href: '#', onclick: function (e) {
+            e.preventDefault();
+            db.storage.from('invoices').createSignedUrl(d.file_path, 600).then(function (r) {
+              if (r.error) toast(r.error.message, 'error'); else window.open(r.data.signedUrl, '_blank', 'noopener');
+            });
+          } }, '(open ' + d.file_name + ')'),
+          ', fix anything that is wrong, then press Confirm & record. Amounts are before tax.'),
+        dupNote,
+        d.notes ? h('p', { class: 'hint' }, h('strong', {}, 'Note from the scan: '), d.notes) : null,
+        d.currency && d.currency !== 'USD' ? h('p', { class: 'form-error' }, 'This invoice appears to be in ' + d.currency + '. Enter the amounts in US dollars.') : null,
+        h('div', { class: 'form-grid' },
+          field('Supplier', supplier), field('Invoice number', number), field('Invoice date', date),
+          field('Invoice total incl. tax ($)', total), field('Tax / VAT ($)', tax), field('Tax', taxMode)),
+        table(['Invoice line', 'Goes to', 'Qty', 'Counted in', 'Amount ($)', 'Result'], rows),
+        summary,
+        h('div', { class: 'form-actions' },
+          confirmBtn,
+          h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+            if (!window.confirm('Discard this scan? Nothing has been recorded.')) return;
+            discardInvoiceDraft();
+            showTab('purchases');
+          } }, 'Discard'))
+      ].filter(Boolean));
+      updateSummary();
+    }
+
+    draw();
+    return box;
+  }
+
+  // Adds a product the invoice mentions but the inventory doesn't have yet. Cost comes from the invoice.
+  function quickAddProduct(line, done) {
+    var guess = line.unit === 'length' || line.unit === 'metre' ? 'profile' : line.unit === 'piece' ? 'accessory' : 'glass';
+    var kindSel = h('select', { required: true }, Object.keys(KIND_LABELS).map(function (k) { return h('option', { value: k }, KIND_LABELS[k]); }));
+    kindSel.value = guess;
+    var name = h('input', { type: 'text', required: true, maxlength: 120, value: line.description.slice(0, 120) });
+    var cats = { Aluminium: true, Accessories: true };
+    products.forEach(function (p) { cats[p.category] = true; });
+    var category = h('input', { type: 'text', required: true, maxlength: 80, list: 'quick-categories' });
+    var colour = h('input', { type: 'text', maxlength: 60, placeholder: 'e.g. Bronze, White, Clear' });
+    var price = h('input', { type: 'number', min: '0', step: '0.01', placeholder: 'Set later in Inventory' });
+    var sheetW = h('input', { type: 'number', min: '1', step: '1', value: line.sheet_w || 1830 });
+    var sheetH = h('input', { type: 'number', min: '1', step: '1', value: line.sheet_h || 2440 });
+    var lengthMm = h('input', { type: 'number', min: '1', step: '1', value: line.length_mm || '', placeholder: 'e.g. 6000' });
+    var fPrice = field('', price), fW = field('Sheet width (mm)', sheetW), fH = field('Sheet height (mm)', sheetH);
+    var fLen = field('Full length (mm, blank if sold by the metre)', lengthMm);
+    var error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    var saveBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add product');
+    var dlg = h('dialog', { class: 'void-dialog plain-dialog' });
+
+    function layout() {
+      var k = kindSel.value;
+      fPrice.firstChild.textContent = k === 'accessory' ? 'Selling price each ($)' : 'Selling price per ' + unitOf(k) + ' ($)';
+      fW.style.display = fH.style.display = k === 'glass' ? '' : 'none';
+      fLen.style.display = k === 'profile' ? '' : 'none';
+    }
+    kindSel.addEventListener('change', layout);
+    dlg.addEventListener('close', function () { dlg.remove(); });
+
+    dlg.append(h('form', { onsubmit: function (e) {
+      e.preventDefault();
+      var k = kindSel.value;
+      var row = {
+        kind: k,
+        product_name: name.value.trim(),
+        category: category.value.trim(),
+        colour: colour.value.trim() || null,
+        unit_cost: 0,
+        selling_price: parseFloat(price.value) || 0,
+        cut_price: 0,
+        length_mm: k === 'profile' && parseInt(lengthMm.value, 10) > 0 ? parseInt(lengthMm.value, 10) : null,
+        reorder_level: 0
+      };
+      if (k === 'glass') { row.sheet_width_mm = parseInt(sheetW.value, 10) || 1830; row.sheet_height_mm = parseInt(sheetH.value, 10) || 2440; }
+      saveBtn.disabled = true;
+      error.hidden = true;
+      db.from('inventory').insert([row]).select().single().then(must).then(function (created) {
+        return loadProducts().then(function () {
+          line.target = 'stock';
+          line.product_id = created.id;
+          line.confidence = null;
+          fitInvoiceUnit(line);
+          dlg.close();
+          toast(created.product_name + ' added to Inventory', 'ok');
+          done();
+        });
+      }).catch(function (err) {
+        error.textContent = (err && err.message) || 'Could not add the product.';
+        error.hidden = false;
+        saveBtn.disabled = false;
+      });
+    } },
+      h('h3', {}, 'Add a new product'),
+      h('p', { class: 'hint', style: 'margin-top:0' }, 'From the invoice line: ' + line.description + '. Stock and cost come from this invoice when you confirm it.'),
+      h('div', { class: 'form-grid' },
+        field('Type', kindSel), field('Product name', name), field('Category', category),
+        h('datalist', { id: 'quick-categories' }, Object.keys(cats).map(function (c) { return h('option', { value: c }); })),
+        field('Colour / finish (optional)', colour), fPrice, fW, fH, fLen),
+      error,
+      h('div', { class: 'form-actions' }, saveBtn,
+        h('button', { type: 'button', class: 'btn btn-small', onclick: function () { dlg.close(); } }, 'Cancel'))));
+    layout();
+    document.body.append(dlg);
+    dlg.showModal();
+    name.focus();
+  }
+
+  function invoiceHistoryCard(res, urls) {
+    if (res.error) {
+      return card('Supplier invoices', h('p', { class: 'hint' }, 'Scanned invoices are not set up yet: re-run supabase/admin.sql and deploy the scan-invoice function.'));
+    }
+    var list = res.data || [];
+    var total = res.count || list.length;
+    return card('Supplier invoices',
+      table(['Entered', 'Supplier', 'Invoice', 'Invoice total', 'Recorded', 'File', ''],
+        list.map(function (i) {
+          var label = (i.invoice_no ? 'No. ' + i.invoice_no : 'No number') + (i.invoice_date ? ', ' + plainDate(i.invoice_date) : '');
+          return voidedRow([fmtDate(i.created_at), i.supplier, label,
+            i.invoice_total === null ? '\u2014' : money(i.invoice_total), money(i.posted_amount),
+            urls[i.file_path] ? h('a', { href: urls[i.file_path], target: '_blank', rel: 'noopener' }, 'Open') : '\u2014',
+            voidCell(i, function () {
+              openVoidDialog({
+                title: 'Invoice',
+                details: [i.supplier + ', ' + label, 'Recorded ' + money(i.posted_amount) + ' on ' + fmtDate(i.created_at)],
+                effect: 'Voids every purchase and expense recorded from this invoice: the stock comes off again and the money is reversed in the ledger. ' +
+                  'Not possible if some of that stock has already been sold. You can then scan the invoice again.',
+                rpc: 'void_supplier_invoice',
+                params: { p_invoice_id: i.id }
+              });
+            })], i);
+        }), [3, 4]),
+      total > list.length ? h('div', { class: 'form-actions' },
+        h('span', { class: 'muted' }, 'Showing ' + list.length + ' of ' + total),
+        h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+          var y = window.scrollY;
+          invoiceLimit += 20;
+          showTab('purchases').then(function () { window.scrollTo(0, y); });
+        } }, 'Load more')) : null,
+      list.length ? h('p', { class: 'hint' }, 'File links work for one hour; reopen this tab for fresh links.') : null);
+  }
+
   // --------------------------------------------------------------- purchases
 
   function renderPurchases() {
@@ -1072,10 +1608,24 @@
     if (searchText(hs.supplier)) purchasesQuery = purchasesQuery.ilike('supplier', '%' + searchText(hs.supplier) + '%');
     return Promise.all([
       loadProducts(),
-      filteredHistory(purchasesQuery, hs)
+      filteredHistory(purchasesQuery, hs),
+      db.from('supplier_invoices').select('*, ' + VOID_EMBED, { count: 'exact' })
+        .order('created_at', { ascending: false }).limit(invoiceLimit)
     ]).then(function (res) {
+      var invoicesRes = res[2];
+      var paths = (invoicesRes.data || []).map(function (i) { return i.file_path; }).filter(Boolean);
+      var signing = paths.length
+        ? db.storage.from('invoices').createSignedUrls(paths, 3600).then(function (r) { return r.error ? [] : r.data; })
+        : Promise.resolve([]);
+      return signing.then(function (signed) {
+        var urls = {};
+        signed.forEach(function (x) { if (x.signedUrl) urls[x.path] = x.signedUrl; });
+        return res.concat([invoiceHistoryCard(invoicesRes, urls)]);
+      });
+    }).then(function (res) {
       var history = must(res[1]);
       var historyTotal = res[1].count;
+      var invoicesCard = res[3];
       var product = productSelect(true);
       var qty = numberInput({ min: '0.01', step: '0.01', value: '1' });
       var cost = numberInput({ min: '0', step: '0.01' });
@@ -1127,7 +1677,9 @@
 
       panel.replaceChildren(
         h('h2', {}, 'Purchases'),
+        invoiceDraft ? invoiceReview(invoiceDraft) : invoiceScanCard(),
         card('Receive stock', form),
+        invoicesCard,
         card('Purchase history',
           historyFilters('purchases', [
             { key: 'product', label: 'Product', el: productFilter() },
@@ -1353,6 +1905,9 @@
     }
     if (v.entity_type === 'product') {
       return 'Product deleted: ' + productName(s) + (s.category ? ' (' + s.category + ')' : '');
+    }
+    if (v.entity_type === 'supplier_invoice') {
+      return 'Supplier invoice: ' + (s.supplier || '') + (s.invoice_no ? ' no. ' + s.invoice_no : '') + ' (' + money(s.posted_amount) + ')';
     }
     return (ADJ_LABELS[s.adjustment_type] || 'Adjustment') + ': ' + qtyUnit(s.qty, snapKind(s)) + ' ' + (s.product_name || '');
   }

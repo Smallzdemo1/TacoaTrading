@@ -221,8 +221,18 @@ window.TACOA_HELP = {
 
   purchases: {
     title: 'Purchases',
-    intro: 'Record stock delivered by suppliers. This is how stock goes up.',
+    intro: 'Record stock delivered by suppliers. This is how stock goes up. You can type a delivery in, or scan the supplier\u2019s invoice and let it fill everything in for you.',
     tasks: [
+      { title: 'Scan a supplier invoice', steps: [
+        'Under **Scan a supplier invoice**, take a photo of the invoice (flat, in good light, all of it in the picture) or choose its PDF, then press **Read invoice**. Reading takes up to a minute.',
+        'Check the **Supplier**, **Invoice number**, **Invoice date**, **Invoice total** and **Tax / VAT** at the top against the paper invoice.',
+        'For **Tax**, choose **Add to the stock cost** (normal), **Record as an expense**, or **Leave out** if the business claims the VAT back.',
+        'Check every line. **Goes to** is the product it will be added to, or **Expense** for things like transport and labour, or **Leave out**. Lines marked **No match**, **Unsure** or **Please check** need your attention.',
+        'Check the **Qty** and what it is **Counted in** (whole sheets or sqm, full lengths or metres, pieces). The **Result** column shows exactly what will be added to stock and the cost per unit.',
+        'If the invoice has a product you don\u2019t stock yet, choose **+ Add as a new product\u2026** in Goes to.',
+        'The box at the bottom must say it **matches the invoice total**. Then press **Confirm & record**. Nothing is recorded before this.',
+        'Wrong scan? Press **Discard** and nothing is recorded.'
+      ] },
       { title: 'Receive a delivery', steps: [
         'Choose the **Product**.',
         'Enter how much arrived: sqm for glass, number of lengths for profiles, number of pieces for accessories.',
@@ -231,12 +241,16 @@ window.TACOA_HELP = {
       ] },
       { title: 'Fix a wrong delivery', steps: [
         'Find it in **Purchase history**, press **Void** and type the reason, then enter it again correctly.',
+        'A whole scanned invoice can be voided from **Supplier invoices**: every stock line and expense from it is reversed, and you can scan it again.',
         'A delivery cannot be voided if some of that stock has already been sold. Use a Stock count correction instead.'
       ] }
     ],
     tips: [
       'The product cost is updated to the average of the old stock and the new delivery, so profit figures stay accurate.',
-      'If a product does not exist yet, add it in **Inventory** first with opening stock 0.'
+      'If a product does not exist yet, add it in **Inventory** first with opening stock 0.',
+      'Scanning learns: once you have matched a supplier\u2019s wording to a product, the next invoice from that supplier is matched the same way (**Matched before**).',
+      'The same invoice number from the same supplier cannot be recorded twice. The original photo or PDF is kept under **Supplier invoices** (**Open**).',
+      'Everything is recorded in US dollars. If an invoice is in another currency, convert the amounts before confirming.'
     ]
   },
 

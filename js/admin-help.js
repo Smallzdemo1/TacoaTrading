@@ -283,8 +283,9 @@ window.TACOA_HELP = {
       ] },
       { title: 'Add an expense or other income', steps: [
         'Choose **Expense** or **Other income**.',
-        'For an expense, choose the **Category** (Wages, Rent, Transport & delivery, Fuel...). Use **Other** only if nothing fits.',
-        'Enter the **Amount** and a clear **Description** (e.g. Fuel for delivery to Gweru).',
+        'For an expense, choose the **Category** (Wages, Rent, Transport & delivery, Fuel, Job materials...). Use **Other** only if nothing fits.',
+        'Enter the **Amount**, the **Date paid** (the date on the receipt) and a clear **Description** (e.g. Fuel for delivery to Gweru).',
+        'Add a photo or PDF of the receipt under **Receipt photo or PDF**. It is kept with the entry; press **Receipt** in the Ledger to see it.',
         'Press **Add entry**.',
         'Pay staff from the **Staff** tab instead: it records the wages expense for you and keeps each person\u2019s pay history.'
       ] },

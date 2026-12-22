@@ -1806,8 +1806,8 @@
   // Same list as accounting_entries_category_check in admin.sql.
   var EXPENSE_CATEGORIES = {
     wages: 'Wages', rent: 'Rent', transport: 'Transport & delivery', fuel: 'Fuel', utilities: 'Electricity, water & phone',
-    repairs: 'Repairs & maintenance', supplies: 'Tools & supplies', marketing: 'Advertising', bank_fees: 'Bank charges',
-    taxes: 'Taxes & levies', other: 'Other'
+    repairs: 'Repairs & maintenance', supplies: 'Tools & supplies', materials: 'Job materials (glass, aluminium)',
+    marketing: 'Advertising', bank_fees: 'Bank charges', taxes: 'Taxes & levies', other: 'Other'
   };
 
   function categorySelect(value) {
@@ -1820,8 +1820,9 @@
   // A first guess for invoice charges; the admin can change it.
   function guessCategory(text) {
     var t = String(text || '').toLowerCase();
-    if (/deliver|transport|freight|courier|haulage|carriage/.test(t)) return 'transport';
+    if (/deliver|transport|freight|courier|haulage|carriage|toll/.test(t)) return 'transport';
     if (/fuel|diesel|petrol/.test(t)) return 'fuel';
+    if (/glass|alumin|profile|silicon|lug|handle/.test(t)) return 'materials';
     if (/vat|tax|levy|duty/.test(t)) return 'taxes';
     if (/repair|service|maintenance/.test(t)) return 'repairs';
     if (/tool|blade|drill|bit|consumable/.test(t)) return 'supplies';
@@ -1899,18 +1900,39 @@
       var fCategory = field('Category', category);
       var amount = numberInput({ min: '0.01', step: '0.01' });
       var desc = h('input', { type: 'text', required: true, maxlength: 200, placeholder: 'e.g. Fuel for delivery to Gweru' });
+      var paidOn = h('input', { type: 'date', required: true, value: isoDay(new Date()), max: isoDay(new Date()) });
+      var receipt = h('input', { type: 'file', accept: 'application/pdf,image/*' });
       kind.addEventListener('change', function () {
         var exp = kind.value === 'expense';
         fCategory.style.display = exp ? '' : 'none';
         category.required = exp;
       });
       var entryForm = h('form', { onsubmit: submitHandler(function () {
-        return db.rpc('record_expense', {
-          p_kind: kind.value, p_amount: parseFloat(amount.value), p_description: desc.value,
-          p_category: kind.value === 'expense' ? category.value : null
-        }).then(must);
+        var file = receipt.files && receipt.files[0];
+        var upload = file ? prepareInvoiceFile(file).then(function (f) {
+          var ext = String(f.name).split('.').pop().toLowerCase();
+          if (!INVOICE_TYPES[ext]) throw new Error('The receipt must be a PDF or a photo (JPG, PNG or WebP).');
+          if (f.size > 10 * 1048576) throw new Error('The receipt file is larger than 10 MB.');
+          var path = invoicePath(f);
+          return db.storage.from('invoices').upload(path, f, { contentType: INVOICE_TYPES[ext] }).then(function (r) {
+            if (r.error) throw r.error;
+            return path;
+          });
+        }) : Promise.resolve(null);
+        return upload.then(function (path) {
+          return db.rpc('record_expense', {
+            p_kind: kind.value, p_amount: parseFloat(amount.value), p_description: desc.value,
+            p_category: kind.value === 'expense' ? category.value : null,
+            p_paid_on: paidOn.value || null,
+            p_receipt_path: path
+          }).then(must).catch(function (err) {
+            if (path) db.storage.from('invoices').remove([path]);
+            throw err;
+          });
+        });
       }, 'Entry recorded') },
-        h('div', { class: 'form-grid' }, field('Type', kind), fCategory, field('Amount ($)', amount), field('Description', desc)),
+        h('div', { class: 'form-grid' }, field('Type', kind), fCategory, field('Amount ($)', amount), field('Date paid', paidOn),
+          field('Description', desc), field('Receipt photo or PDF (optional)', receipt)),
         h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add entry')),
         h('p', { class: 'hint' }, 'Wages are easier to record from the Staff tab, which also keeps each person\u2019s pay history.')
       );
@@ -1948,7 +1970,13 @@
         card('Ledger (latest 200 in period)', table(['Date', 'Type', 'Category', 'Description', 'Amount', ''],
           ledger.map(function (l) {
             return voidedRow([fmtDate(l.created_at), l.entry_type.replace('_', ' '),
-              l.category ? EXPENSE_CATEGORIES[l.category] || l.category : '\u2014', l.description || '—',
+              l.category ? EXPENSE_CATEGORIES[l.category] || l.category : '\u2014',
+              h('div', {}, l.description || '—', l.receipt_path ? h('div', {}, h('a', { href: '#', onclick: function (e) {
+                e.preventDefault();
+                db.storage.from('invoices').createSignedUrl(l.receipt_path, 600).then(function (r) {
+                  if (r.error) toast(r.error.message, 'error'); else window.open(r.data.signedUrl, '_blank', 'noopener');
+                });
+              } }, 'Receipt')) : null),
               h('span', { class: Number(l.amount) < 0 ? 'neg' : 'pos' }, money(l.amount)), ledgerVoid(l)], l);
           }), [4])),
         card('Voids log (in period)', table(['Voided', 'What', 'Originally entered', 'Reason', 'By'],

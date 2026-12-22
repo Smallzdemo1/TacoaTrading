@@ -483,19 +483,28 @@ alter table public.accounting_entries add column if not exists category text;
 alter table public.accounting_entries drop constraint if exists accounting_entries_category_check;
 alter table public.accounting_entries add constraint accounting_entries_category_check
   check (category is null or category in ('wages', 'rent', 'transport', 'fuel', 'utilities', 'repairs',
-                                          'supplies', 'marketing', 'bank_fees', 'taxes', 'other'));
+                                          'supplies', 'materials', 'marketing', 'bank_fees', 'taxes', 'other'));
 -- Expenses and other income can be voided (void_expense): the original is stamped and an
 -- opposite entry (reversal_of = original) is added, so the period totals net to zero.
 alter table public.accounting_entries add column if not exists voided_at timestamptz;
 alter table public.accounting_entries add column if not exists void_id uuid references public.voids(id);
 alter table public.accounting_entries add column if not exists reversal_of uuid references public.accounting_entries(id);
+-- created_at is when the money was paid (an expense can be dated back to its receipt);
+-- entered_at is when it was typed in (NULL on older rows = created_at).
+alter table public.accounting_entries add column if not exists entered_at timestamptz;
+alter table public.accounting_entries alter column entered_at set default now();
+-- Photo or PDF of the receipt, in the private "invoices" storage bucket.
+alter table public.accounting_entries add column if not exists receipt_path text;
 
 drop function if exists public.record_expense(text, numeric, text);
+drop function if exists public.record_expense(text, numeric, text, text);
 create or replace function public.record_expense(
   p_kind text,
   p_amount numeric,
   p_description text,
-  p_category text default null
+  p_category text default null,
+  p_paid_on date default null,
+  p_receipt_path text default null
 )
 returns public.accounting_entries
 language plpgsql
@@ -504,15 +513,25 @@ set search_path = public
 as $$
 declare
   v_entry public.accounting_entries%rowtype;
+  v_today date := (now() at time zone 'Africa/Harare')::date;
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
   if p_kind not in ('expense', 'income') then raise exception 'Invalid entry type'; end if;
   if p_amount is null or p_amount <= 0 then raise exception 'Amount must be greater than zero'; end if;
   if nullif(trim(p_description), '') is null then raise exception 'Description is required'; end if;
+  if p_paid_on > v_today then raise exception 'The date cannot be in the future'; end if;
+  if p_paid_on < v_today - 366 then raise exception 'The date can be at most a year ago'; end if;
+  if p_receipt_path is not null and p_receipt_path !~ '^[0-9a-f-]{36}/[A-Za-z0-9._-]{1,120}$' then
+    raise exception 'Invalid receipt file';
+  end if;
 
-  insert into public.accounting_entries (entry_type, amount, description, category)
+  insert into public.accounting_entries (entry_type, amount, description, category, created_at, receipt_path)
   values (p_kind, case when p_kind = 'expense' then -round(p_amount, 2) else round(p_amount, 2) end, trim(p_description),
-          case when p_kind = 'expense' then coalesce(nullif(p_category, ''), 'other') end)
+          case when p_kind = 'expense' then coalesce(nullif(p_category, ''), 'other') end,
+          -- an earlier date is booked at midday Harare time on that day
+          case when p_paid_on is null or p_paid_on = v_today then now()
+               else (p_paid_on + time '12:00') at time zone 'Africa/Harare' end,
+          p_receipt_path)
   returning * into v_entry;
 
   return v_entry;
@@ -1079,7 +1098,7 @@ revoke all on function public.record_sale(uuid, numeric, numeric, text, uuid, te
 revoke all on function public.record_sale_receipt(jsonb, text, text, text) from public, anon;
 revoke all on function public.record_purchase(uuid, numeric, numeric, text) from public, anon;
 revoke all on function public.record_adjustment(uuid, text, numeric, text) from public, anon;
-revoke all on function public.record_expense(text, numeric, text, text) from public, anon;
+revoke all on function public.record_expense(text, numeric, text, text, date, text) from public, anon;
 revoke all on function public.accounting_report(timestamptz, timestamptz) from public, anon;
 revoke all on function public.void_purchase(uuid, text) from public, anon;
 revoke all on function public.void_receipt(uuid, text) from public, anon;
@@ -1096,7 +1115,7 @@ grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid,
 grant execute on function public.record_sale_receipt(jsonb, text, text, text) to authenticated;
 grant execute on function public.record_purchase(uuid, numeric, numeric, text) to authenticated;
 grant execute on function public.record_adjustment(uuid, text, numeric, text) to authenticated;
-grant execute on function public.record_expense(text, numeric, text, text) to authenticated;
+grant execute on function public.record_expense(text, numeric, text, text, date, text) to authenticated;
 grant execute on function public.accounting_report(timestamptz, timestamptz) to authenticated;
 grant execute on function public.void_purchase(uuid, text) to authenticated;
 grant execute on function public.void_receipt(uuid, text) to authenticated;
@@ -1828,7 +1847,8 @@ create policy "Admins read invoice files" on storage.objects for select to authe
 -- only uploads that were never posted (a cancelled scan); posted originals are kept for audit
 create policy "Admins delete invoice files" on storage.objects for delete to authenticated
   using (bucket_id = 'invoices' and public.is_admin()
-         and not exists (select 1 from public.supplier_invoices si where si.file_path = storage.objects.name));
+         and not exists (select 1 from public.supplier_invoices si where si.file_path = storage.objects.name)
+         and not exists (select 1 from public.accounting_entries ae where ae.receipt_path = storage.objects.name));
 
 -- ---------------------------------------------------------------------------
 -- Staff and wages (Staff tab). employees is the staff list with their usual

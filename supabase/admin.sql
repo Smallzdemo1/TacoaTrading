@@ -123,8 +123,9 @@ alter table public.inventory add column if not exists length_mm integer check (l
 alter table public.inventory add column if not exists colour text;
 
 alter table public.voids drop constraint if exists voids_entity_type_check;
+-- Every entity type that can be voided. Keep this the only definition, so re-running the file never fails.
 alter table public.voids add constraint voids_entity_type_check
-  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment', 'product'));
+  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment', 'product', 'supplier_invoice', 'expense'));
 
 -- Archived products are hidden from pick lists but keep all their history.
 alter table public.inventory add column if not exists archived_at timestamptz;
@@ -477,10 +478,24 @@ begin
 end;
 $$;
 
+-- Expense categories (wages, rent...) for the P&L breakdown. NULL on older entries = uncategorised.
+alter table public.accounting_entries add column if not exists category text;
+alter table public.accounting_entries drop constraint if exists accounting_entries_category_check;
+alter table public.accounting_entries add constraint accounting_entries_category_check
+  check (category is null or category in ('wages', 'rent', 'transport', 'fuel', 'utilities', 'repairs',
+                                          'supplies', 'marketing', 'bank_fees', 'taxes', 'other'));
+-- Expenses and other income can be voided (void_expense): the original is stamped and an
+-- opposite entry (reversal_of = original) is added, so the period totals net to zero.
+alter table public.accounting_entries add column if not exists voided_at timestamptz;
+alter table public.accounting_entries add column if not exists void_id uuid references public.voids(id);
+alter table public.accounting_entries add column if not exists reversal_of uuid references public.accounting_entries(id);
+
+drop function if exists public.record_expense(text, numeric, text);
 create or replace function public.record_expense(
   p_kind text,
   p_amount numeric,
-  p_description text
+  p_description text,
+  p_category text default null
 )
 returns public.accounting_entries
 language plpgsql
@@ -495,8 +510,9 @@ begin
   if p_amount is null or p_amount <= 0 then raise exception 'Amount must be greater than zero'; end if;
   if nullif(trim(p_description), '') is null then raise exception 'Description is required'; end if;
 
-  insert into public.accounting_entries (entry_type, amount, description)
-  values (p_kind, case when p_kind = 'expense' then -round(p_amount, 2) else round(p_amount, 2) end, trim(p_description))
+  insert into public.accounting_entries (entry_type, amount, description, category)
+  values (p_kind, case when p_kind = 'expense' then -round(p_amount, 2) else round(p_amount, 2) end, trim(p_description),
+          case when p_kind = 'expense' then coalesce(nullif(p_category, ''), 'other') end)
   returning * into v_entry;
 
   return v_entry;
@@ -1063,7 +1079,7 @@ revoke all on function public.record_sale(uuid, numeric, numeric, text, uuid, te
 revoke all on function public.record_sale_receipt(jsonb, text, text, text) from public, anon;
 revoke all on function public.record_purchase(uuid, numeric, numeric, text) from public, anon;
 revoke all on function public.record_adjustment(uuid, text, numeric, text) from public, anon;
-revoke all on function public.record_expense(text, numeric, text) from public, anon;
+revoke all on function public.record_expense(text, numeric, text, text) from public, anon;
 revoke all on function public.accounting_report(timestamptz, timestamptz) from public, anon;
 revoke all on function public.void_purchase(uuid, text) from public, anon;
 revoke all on function public.void_receipt(uuid, text) from public, anon;
@@ -1080,7 +1096,7 @@ grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid,
 grant execute on function public.record_sale_receipt(jsonb, text, text, text) to authenticated;
 grant execute on function public.record_purchase(uuid, numeric, numeric, text) to authenticated;
 grant execute on function public.record_adjustment(uuid, text, numeric, text) to authenticated;
-grant execute on function public.record_expense(text, numeric, text) to authenticated;
+grant execute on function public.record_expense(text, numeric, text, text) to authenticated;
 grant execute on function public.accounting_report(timestamptz, timestamptz) to authenticated;
 grant execute on function public.void_purchase(uuid, text) to authenticated;
 grant execute on function public.void_receipt(uuid, text) to authenticated;
@@ -1621,10 +1637,6 @@ alter table public.accounting_entries add column if not exists invoice_id uuid r
 create index if not exists idx_purchases_invoice on public.purchases(invoice_id) where invoice_id is not null;
 create index if not exists idx_accounting_invoice on public.accounting_entries(invoice_id) where invoice_id is not null;
 
-alter table public.voids drop constraint if exists voids_entity_type_check;
-alter table public.voids add constraint voids_entity_type_check
-  check (entity_type in ('purchase', 'receipt', 'adjustment', 'job_payment', 'product', 'supplier_invoice'));
-
 -- "CLR FLT 6mm 2440x1830" -> "clr flt 6mm 2440x1830". scan-invoice uses the same rule.
 create or replace function public.alias_key(p text)
 returns text
@@ -1718,7 +1730,8 @@ begin
     elsif v_target = 'expense' then
       v_product := null;
       if v_amt is null or v_amt <= 0 then raise exception 'Amount for "%" must be greater than zero', v_desc; end if;
-      v_entry := public.record_expense('expense', v_amt, left(coalesce(nullif(v_desc, ''), 'Invoice charge') || ' (' || v_label || ')', 300));
+      v_entry := public.record_expense('expense', v_amt, left(coalesce(nullif(v_desc, ''), 'Invoice charge') || ' (' || v_label || ')', 300),
+                                       coalesce(nullif(v_line ->> 'category', ''), 'other'));
       update public.accounting_entries set invoice_id = v_id where id = v_entry.id;
     elsif v_target = 'skip' then
       v_product := null;
@@ -1775,15 +1788,19 @@ begin
   end loop;
 
   -- original expense lines are negative; their reversals (positive) are linked to the invoice too
-  for v_entry in select * from public.accounting_entries where invoice_id = v_inv.id and entry_type = 'expense' and amount < 0 loop
-    insert into public.accounting_entries (entry_type, amount, description, invoice_id)
-    values ('expense', -v_entry.amount, left('VOID ' || v_entry.description || '. Reason: ' || v_reason, 500), v_inv.id);
+  for v_entry in select * from public.accounting_entries
+                  where invoice_id = v_inv.id and entry_type = 'expense' and amount < 0 and reversal_of is null and voided_at is null loop
+    insert into public.accounting_entries (entry_type, amount, description, invoice_id, category, reversal_of)
+    values ('expense', -v_entry.amount, left('VOID ' || v_entry.description || '. Reason: ' || v_reason, 500), v_inv.id,
+            v_entry.category, v_entry.id);
   end loop;
 
   insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
   values ('supplier_invoice', v_inv.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'), to_jsonb(v_inv))
   returning * into v_void;
 
+  update public.accounting_entries set voided_at = v_void.voided_at, void_id = v_void.id
+   where invoice_id = v_inv.id and amount < 0 and reversal_of is null and voided_at is null;
   update public.supplier_invoices set voided_at = v_void.voided_at, void_id = v_void.id where id = v_inv.id;
   return v_void.id;
 end;
@@ -1812,3 +1829,158 @@ create policy "Admins read invoice files" on storage.objects for select to authe
 create policy "Admins delete invoice files" on storage.objects for delete to authenticated
   using (bucket_id = 'invoices' and public.is_admin()
          and not exists (select 1 from public.supplier_invoices si where si.file_path = storage.objects.name));
+
+-- ---------------------------------------------------------------------------
+-- Staff and wages (Staff tab). employees is the staff list with their usual
+-- pay; pay_wages records one or more wage payments, each as a "wages"
+-- expense in the ledger plus a wage_payments row for the person's history.
+-- A wrong payment is voided with void_expense on its ledger entry.
+-- ---------------------------------------------------------------------------
+create table if not exists public.employees (
+  id uuid primary key default gen_random_uuid(),
+  full_name text not null check (char_length(trim(full_name)) between 2 and 120),
+  job_title text,
+  phone text,
+  pay_amount numeric(12,2) not null default 0 check (pay_amount >= 0),
+  pay_frequency text not null default 'monthly' check (pay_frequency in ('monthly', 'fortnightly', 'weekly', 'daily')),
+  start_date date,
+  notes text,
+  active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+drop trigger if exists employees_touch on public.employees;
+create trigger employees_touch before update on public.employees
+for each row execute function public.touch_updated_at();
+
+create table if not exists public.wage_payments (
+  id uuid primary key default gen_random_uuid(),
+  employee_id uuid not null references public.employees(id),
+  period text not null,
+  amount numeric(12,2) not null check (amount > 0),
+  method text,
+  note text,
+  entry_id uuid not null references public.accounting_entries(id),
+  paid_by text,
+  created_at timestamptz not null default now(),
+  voided_at timestamptz,
+  void_id uuid references public.voids(id)
+);
+create index if not exists idx_wage_payments_employee on public.wage_payments(employee_id, created_at desc);
+create index if not exists idx_wage_payments_created on public.wage_payments(created_at desc);
+
+alter table public.employees enable row level security;
+alter table public.wage_payments enable row level security;
+drop policy if exists "Admins read employees" on public.employees;
+drop policy if exists "Admins insert employees" on public.employees;
+drop policy if exists "Admins update employees" on public.employees;
+create policy "Admins read employees" on public.employees for select to authenticated using (public.is_admin());
+create policy "Admins insert employees" on public.employees for insert to authenticated with check (public.is_admin());
+create policy "Admins update employees" on public.employees for update to authenticated using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "Admins read wage payments" on public.wage_payments;
+create policy "Admins read wage payments" on public.wage_payments for select to authenticated using (public.is_admin());
+
+-- p_items: [{ "employee_id": uuid, "amount": number, "note": text }]. Returns how many were paid.
+create or replace function public.pay_wages(p_period text, p_method text, p_items jsonb)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_period text := left(trim(coalesce(p_period, '')), 60);
+  v_method text := left(nullif(trim(p_method), ''), 40);
+  v_item jsonb;
+  v_emp public.employees%rowtype;
+  v_amt numeric;
+  v_note text;
+  v_entry public.accounting_entries%rowtype;
+  v_count integer := 0;
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_period = '' then raise exception 'Enter the pay period (e.g. December 2026)'; end if;
+  if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'Choose who is being paid';
+  end if;
+
+  for v_item in select value from jsonb_array_elements(p_items) loop
+    select * into v_emp from public.employees where id = (v_item ->> 'employee_id')::uuid;
+    if not found then raise exception 'Employee not found'; end if;
+    v_amt := round((v_item ->> 'amount')::numeric, 2);
+    if v_amt is null or v_amt <= 0 then raise exception 'Enter the amount for %', v_emp.full_name; end if;
+    v_note := left(nullif(trim(v_item ->> 'note'), ''), 200);
+
+    v_entry := public.record_expense('expense', v_amt,
+      left('Wages: ' || v_emp.full_name || ', ' || v_period || coalesce(' (' || v_note || ')', '') || coalesce(' by ' || v_method, ''), 300),
+      'wages');
+    insert into public.wage_payments (employee_id, period, amount, method, note, entry_id, paid_by)
+    values (v_emp.id, v_period, v_amt, v_method, v_note, v_entry.id, coalesce(auth.jwt() ->> 'email', 'unknown'));
+    v_count := v_count + 1;
+  end loop;
+
+  return v_count;
+end;
+$$;
+
+-- Voids an expense or other-income entry (including a wage payment) with an opposite entry.
+create or replace function public.void_expense(p_entry_id uuid, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_e public.accounting_entries%rowtype;
+  v_void public.voids%rowtype;
+  v_reason text := trim(p_reason);
+begin
+  if not public.is_admin() then raise exception 'Not authorised'; end if;
+  if v_reason is null or char_length(v_reason) < 5 then raise exception 'Please give a reason (at least 5 characters)'; end if;
+
+  select * into v_e from public.accounting_entries where id = p_entry_id for update;
+  if not found then raise exception 'Entry not found'; end if;
+  if v_e.entry_type not in ('expense', 'income') then
+    raise exception 'Only expenses and other income can be voided here. Void sales, purchases and payments from their own tab.';
+  end if;
+  if v_e.reversal_of is not null then raise exception 'This is a correction entry and cannot be voided'; end if;
+  if v_e.voided_at is not null then raise exception 'This entry is already voided'; end if;
+  if v_e.invoice_id is not null then
+    raise exception 'This expense came from a supplier invoice. Void the whole invoice under Purchases > Supplier invoices.';
+  end if;
+
+  insert into public.voids (entity_type, entity_id, reason, voided_by, snapshot)
+  values ('expense', v_e.id, v_reason, coalesce(auth.jwt() ->> 'email', 'unknown'), to_jsonb(v_e))
+  returning * into v_void;
+
+  insert into public.accounting_entries (entry_type, amount, description, category, reversal_of)
+  values (v_e.entry_type, -v_e.amount, left('VOID ' || v_e.description || '. Reason: ' || v_reason, 500), v_e.category, v_e.id);
+
+  update public.accounting_entries set voided_at = v_void.voided_at, void_id = v_void.id where id = v_e.id;
+  update public.wage_payments set voided_at = v_void.voided_at, void_id = v_void.id where entry_id = v_e.id;
+  return v_void.id;
+end;
+$$;
+
+-- Expenses per category for the Accounting tab (voids net out in the period they are voided).
+create or replace function public.expense_breakdown(p_from timestamptz default null, p_to timestamptz default null)
+returns table (category text, amount numeric)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  select coalesce(e.category, 'uncategorised'), sum(-e.amount)
+    from public.accounting_entries e
+   where e.entry_type = 'expense'
+     and (p_from is null or e.created_at >= p_from) and (p_to is null or e.created_at < p_to)
+   group by 1
+  having sum(-e.amount) <> 0
+   order by 2 desc;
+$$;
+
+revoke all on function public.pay_wages(text, text, jsonb) from public, anon;
+revoke all on function public.void_expense(uuid, text) from public, anon;
+revoke all on function public.expense_breakdown(timestamptz, timestamptz) from public, anon;
+grant execute on function public.pay_wages(text, text, jsonb) to authenticated;
+grant execute on function public.void_expense(uuid, text) to authenticated;
+grant execute on function public.expense_breakdown(timestamptz, timestamptz) to authenticated;

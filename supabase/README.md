@@ -90,6 +90,8 @@ supabase functions deploy scan-invoice
 
 The model defaults to `gpt-5.4-mini` (a few cents per invoice); set the `OPENAI_MODEL` secret to use another OpenAI model that reads images and PDFs. Invoice images are sent to OpenAI to be read.
 
+**Expenses, wages and staff.** Expenses entered in Accounting have a category (Wages, Rent, Transport & delivery, Fuel, Electricity/water/phone, Repairs, Tools & supplies, Advertising, Bank charges, Taxes & levies, Other); `expense_breakdown` gives the per-category totals shown under the profit and loss. Expenses and other income can be voided from the Ledger (`void_expense`): the original is marked voided and an opposite entry (`reversal_of`) is added, logged in `voids`. Expenses from a scanned supplier invoice are voided with the whole invoice. The Staff tab keeps the staff list (`employees`: name, job, phone, usual pay and how often) and records wages with `pay_wages`, which adds one Wages expense per person and a row in `wage_payments` (period, amount, method, note) for their pay history. A wrong payment is voided like any expense. People who leave are marked as left, not deleted. After changing `admin.sql`, re-run it.
+
 **Admin app and alerts.** The admin is an installable app (`admin.webmanifest`, `admin-sw.js` scoped to `/admin`, icons in `assets/icons/`). Install it from the browser's install button (Android/Windows/Mac) or Safari's Share > Add to Home Screen (iPhone/iPad, iOS 16.4+). "Turn on alerts" stores the device's web-push subscription in `push_subscriptions`; `submit-quote` then sends a push to every device for each new enquiry (secrets `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; the public key is also in `js/supabase-config.js`). While the admin is open, new enquiries also arrive live (Supabase Realtime on `leads`) with a sound, and the count of "new" enquiries shows on the Enquiries tab and app icon. Signing out turns alerts off on that device.
 
 ## 7) Useful tables for the business
@@ -102,6 +104,7 @@ The model defaults to `gpt-5.4-mini` (a few cents per invoice); set the `OPENAI_
 - `accounting_entries` — ledger-style accounting tracking
 - `voids` — audit log of voided purchases, receipts, adjustments, job payments and supplier invoices (reason, who, when, snapshot)
 - `supplier_invoices`, `supplier_item_aliases` — scanned supplier invoices (files in the private `invoices` storage bucket) and how each supplier's wording maps to products
+- `employees`, `wage_payments` — staff list and every wage paid (each also a Wages expense in `accounting_entries`)
 - `jobs`, `job_lines`, `job_materials`, `job_payments` — fabrication jobs, what the customer pays for, stock used, and payments received
 - `vacancies`, `job_applications` — careers page vacancies and the applications received (documents in the private `applications` storage bucket)
 

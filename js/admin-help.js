@@ -56,7 +56,7 @@ window.TACOA_HELP = {
         '**Purchases**: record deliveries from suppliers when they arrive.',
         '**Breakages & Loss**: record any broken or missing stock.',
         '**Fabrication**: move jobs to the next step and record payments.',
-        '**Accounting**: add expenses paid today (transport, wages, rent...).'
+        '**Accounting**: add expenses paid today (transport, fuel, rent...) with the right category. Pay wages from **Staff**.'
       ] },
       { title: 'Every month', steps: [
         '**Accounting**: press **Last month** to see the profit and loss for the month just ended.',
@@ -274,22 +274,57 @@ window.TACOA_HELP = {
 
   accounting: {
     title: 'Accounting',
-    intro: 'Profit and loss for any period, plus expenses and other income.',
+    intro: 'Profit and loss for any period, what the money was spent on, plus expenses and other income.',
     tasks: [
       { title: 'See the profit', steps: [
         'Press **This month**, **Last month**, **This year** or **All time**, or pick dates and press **Apply**.',
-        'The **Profit & loss** table shows sales, cost of goods, fabrication, breakages and expenses down to **Net profit**.'
+        'The **Profit & loss** table shows sales, cost of goods, fabrication, breakages and expenses down to **Net profit**.',
+        'The **Expenses by category** table below it shows where the money went (wages, rent, transport...).'
       ] },
       { title: 'Add an expense or other income', steps: [
-        'Choose **Expense** (rent, transport, wages...) or **Other income**.',
+        'Choose **Expense** or **Other income**.',
+        'For an expense, choose the **Category** (Wages, Rent, Transport & delivery, Fuel...). Use **Other** only if nothing fits.',
         'Enter the **Amount** and a clear **Description** (e.g. Fuel for delivery to Gweru).',
-        'Press **Add entry**.'
+        'Press **Add entry**.',
+        'Pay staff from the **Staff** tab instead: it records the wages expense for you and keeps each person\u2019s pay history.'
+      ] },
+      { title: 'Fix a wrong expense', steps: [
+        'Find it in the **Ledger**, press **Void** and type the reason. An opposite entry is added so it no longer counts.',
+        'Then add it again correctly.',
+        'Expenses that came from a scanned supplier invoice are voided with the whole invoice under **Purchases > Supplier invoices**.'
       ] }
     ],
     tips: [
       'The **Ledger** lists every money entry in the period. The **Voids log** shows everything that was voided, when, by whom and why.',
-      'Stock bought is shown below the table. It only becomes a cost when the stock is sold.',
-      'Expense entries cannot be voided. If one is wrong, add an opposite entry (Other income for the same amount) with a description explaining the correction.'
+      'Stock bought is shown below the table. It only becomes a cost when the stock is sold.'
+    ]
+  },
+
+  staff: {
+    title: 'Staff',
+    intro: 'Your employees, paying wages, and the history of every wage payment.',
+    tasks: [
+      { title: 'Add an employee', steps: [
+        'Press **Add employee**.',
+        'Enter their **Full name**, job title and phone, their **Usual pay** and how often they are **Paid** (monthly, fortnightly, weekly or daily).',
+        'Press **Add employee**.'
+      ] },
+      { title: 'Pay wages', steps: [
+        'Under **Pay wages**, check the **Pay period** (e.g. December 2026) and how they were **Paid by** (cash, bank transfer, EcoCash...).',
+        'Everyone active is ticked with their usual pay. Untick anyone you are not paying now, and change an amount for overtime, deductions or an advance. Add a **Note** to explain.',
+        '**Already paid for this period** means that person has a payment for the same period. Only pay them again if it is an extra payment.',
+        'Check the total and press **Record wages**, then confirm.'
+      ] },
+      { title: 'Fix a wrong payment', steps: [
+        'Find it under **Wage payments**, press **Void** and type the reason, then pay the correct amount under **Pay wages**.'
+      ] },
+      { title: 'Someone leaves', steps: [
+        'Press **Mark as left**. They no longer appear under Pay wages, but their pay history is kept. **Re-activate** brings them back.'
+      ] }
+    ],
+    tips: [
+      'Every wage payment appears in **Accounting** as a **Wages** expense, so the profit is always up to date.',
+      'Choose a person under **Wage payments** to see everything they have been paid.'
     ]
   },
 
@@ -363,4 +398,4 @@ window.TACOA_HELP = {
 
 // Order of the printable guide.
 window.TACOA_HELP_ORDER = ['start', 'rules', 'routine', 'overview', 'sales', 'quotes', 'jobs', 'purchases',
-  'adjustments', 'inventory', 'accounting', 'leads', 'careers', 'practice'];
+  'adjustments', 'inventory', 'accounting', 'staff', 'leads', 'careers', 'practice'];

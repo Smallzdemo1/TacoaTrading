@@ -1160,6 +1160,7 @@
           unit: l.unit,
           amount: amount,
           confidence: l.confidence,
+          category: guessCategory(l.description),
           sheet_w: numOrNull(l.sheet_width_mm),
           sheet_h: numOrNull(l.sheet_height_mm),
           length_mm: numOrNull(l.length_mm)
@@ -1225,7 +1226,7 @@
       if (amt === null || amt < 0) return { error: 'Enter the amount for "' + name + '".' };
       if (l.target === 'expense') {
         if (!(amt > 0)) return { error: 'The amount for "' + name + '" must be more than zero, or choose Leave out.' };
-        out.push({ description: l.description, target: 'expense', amount: round2(amt) });
+        out.push({ description: l.description, target: 'expense', amount: round2(amt), category: l.category || 'other' });
       } else {
         var s = invoiceStock(l);
         if (s.error) return { error: s.error + ' for "' + name + '".' };
@@ -1245,7 +1246,7 @@
           left = round2(left - share);
         });
       } else {
-        out.push({ description: 'VAT / tax', target: 'expense', amount: tax });
+        out.push({ description: 'VAT / tax', target: 'expense', amount: tax, category: 'taxes' });
       }
     }
     if (!out.some(function (l) { return l.target !== 'skip'; })) return { error: 'Every line is set to Leave out, so there is nothing to record.' };
@@ -1437,6 +1438,9 @@
           }));
           unitSel.value = l.unit;
           unitSel.addEventListener('change', function () { l.unit = unitSel.value; updateLine(i); });
+        } else if (l.target === 'expense') {
+          unitSel = categorySelect(l.category || 'other');
+          unitSel.addEventListener('change', function () { l.category = unitSel.value || 'other'; });
         }
         var amount = h('input', { type: 'number', min: '0', step: '0.01', value: l.amount === null ? '' : l.amount, 'aria-label': 'Amount' });
         amount.addEventListener('input', function () { l.amount = numOrNull(amount.value); updateAll(); });
@@ -1471,7 +1475,7 @@
         h('div', { class: 'form-grid' },
           field('Supplier', supplier), field('Invoice number', number), field('Invoice date', date),
           field('Invoice total incl. tax ($)', total), field('Tax / VAT ($)', tax), field('Tax', taxMode)),
-        table(['Invoice line', 'Goes to', 'Qty', 'Counted in', 'Amount ($)', 'Result'], rows),
+        table(['Invoice line', 'Goes to', 'Qty', 'Counted in / category', 'Amount ($)', 'Result'], rows),
         summary,
         h('div', { class: 'form-actions' },
           confirmBtn,
@@ -1799,6 +1803,32 @@
 
   // -------------------------------------------------------------- accounting
 
+  // Same list as accounting_entries_category_check in admin.sql.
+  var EXPENSE_CATEGORIES = {
+    wages: 'Wages', rent: 'Rent', transport: 'Transport & delivery', fuel: 'Fuel', utilities: 'Electricity, water & phone',
+    repairs: 'Repairs & maintenance', supplies: 'Tools & supplies', marketing: 'Advertising', bank_fees: 'Bank charges',
+    taxes: 'Taxes & levies', other: 'Other'
+  };
+
+  function categorySelect(value) {
+    var sel = h('select', { 'aria-label': 'Category' }, h('option', { value: '' }, 'Choose a category\u2026'),
+      Object.keys(EXPENSE_CATEGORIES).map(function (k) { return h('option', { value: k }, EXPENSE_CATEGORIES[k]); }));
+    sel.value = value || '';
+    return sel;
+  }
+
+  // A first guess for invoice charges; the admin can change it.
+  function guessCategory(text) {
+    var t = String(text || '').toLowerCase();
+    if (/deliver|transport|freight|courier|haulage|carriage/.test(t)) return 'transport';
+    if (/fuel|diesel|petrol/.test(t)) return 'fuel';
+    if (/vat|tax|levy|duty/.test(t)) return 'taxes';
+    if (/repair|service|maintenance/.test(t)) return 'repairs';
+    if (/tool|blade|drill|bit|consumable/.test(t)) return 'supplies';
+    if (/bank|charge|fee/.test(t)) return 'bank_fees';
+    return 'other';
+  }
+
   var range = null;
 
   function defaultRange() {
@@ -1810,7 +1840,7 @@
     if (!range) range = defaultRange();
     var r = dayRange(range.from, range.to);
 
-    var ledgerQuery = db.from('accounting_entries').select('*').order('created_at', { ascending: false }).limit(200);
+    var ledgerQuery = db.from('accounting_entries').select('*, ' + VOID_EMBED).order('created_at', { ascending: false }).limit(200);
     if (r.from) ledgerQuery = ledgerQuery.gte('created_at', r.from);
     if (r.to) ledgerQuery = ledgerQuery.lt('created_at', r.to);
     var voidsQuery = db.from('voids').select('*').order('voided_at', { ascending: false }).limit(100);
@@ -1821,11 +1851,13 @@
       db.rpc('accounting_report', { p_from: r.from, p_to: r.to }),
       ledgerQuery,
       voidsQuery,
-      loadProducts()
+      loadProducts(),
+      db.rpc('expense_breakdown', { p_from: r.from, p_to: r.to })
     ]).then(function (res) {
       var rep = must(res[0])[0];
       var ledger = must(res[1]);
       var voids = must(res[2]);
+      var breakdown = must(res[4]);
 
       var from = h('input', { type: 'date', value: range.from || '' });
       var to = h('input', { type: 'date', value: range.to || '' });
@@ -1861,27 +1893,64 @@
         line('Net profit', net, { total: true })
       ], [1]);
 
-      var kind = h('select', { required: true }, h('option', { value: 'expense' }, 'Expense (rent, transport, wages…)'), h('option', { value: 'income' }, 'Other income'));
+      var kind = h('select', { required: true }, h('option', { value: 'expense' }, 'Expense'), h('option', { value: 'income' }, 'Other income'));
+      var category = categorySelect('');
+      category.required = true;
+      var fCategory = field('Category', category);
       var amount = numberInput({ min: '0.01', step: '0.01' });
-      var desc = h('input', { type: 'text', required: true, maxlength: 200 });
+      var desc = h('input', { type: 'text', required: true, maxlength: 200, placeholder: 'e.g. Fuel for delivery to Gweru' });
+      kind.addEventListener('change', function () {
+        var exp = kind.value === 'expense';
+        fCategory.style.display = exp ? '' : 'none';
+        category.required = exp;
+      });
       var entryForm = h('form', { onsubmit: submitHandler(function () {
-        return db.rpc('record_expense', { p_kind: kind.value, p_amount: parseFloat(amount.value), p_description: desc.value }).then(must);
+        return db.rpc('record_expense', {
+          p_kind: kind.value, p_amount: parseFloat(amount.value), p_description: desc.value,
+          p_category: kind.value === 'expense' ? category.value : null
+        }).then(must);
       }, 'Entry recorded') },
-        h('div', { class: 'form-grid' }, field('Type', kind), field('Amount ($)', amount), field('Description', desc)),
-        h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add entry'))
+        h('div', { class: 'form-grid' }, field('Type', kind), fCategory, field('Amount ($)', amount), field('Description', desc)),
+        h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add entry')),
+        h('p', { class: 'hint' }, 'Wages are easier to record from the Staff tab, which also keeps each person\u2019s pay history.')
       );
+
+      var expTotal = breakdown.reduce(function (s, b) { return s + Number(b.amount); }, 0);
+      var breakdownTable = table(['Expenses by category', 'Amount', 'Share'],
+        breakdown.map(function (b) {
+          return [EXPENSE_CATEGORIES[b.category] || 'Uncategorised', money(b.amount), expTotal > 0 ? pct(Number(b.amount) / expTotal * 100) : ''];
+        }).concat(breakdown.length ? [Object.assign(['Total expenses', money(expTotal), ''], { rowClass: 'total' })] : []), [1, 2]);
+
+      function ledgerVoid(l) {
+        if (l.voided_at) return voidCell(l);
+        if ((l.entry_type !== 'expense' && l.entry_type !== 'income') || l.reversal_of) return '';
+        if (l.invoice_id) return h('span', { class: 'muted' }, 'Void the invoice in Purchases');
+        return voidCell(l, function () {
+          openVoidDialog({
+            title: l.entry_type === 'income' ? 'Income' : 'Expense',
+            details: [fmtDate(l.created_at), (l.description || '') + ': ' + money(Math.abs(l.amount))],
+            effect: 'Adds an opposite entry today so this ' + (l.entry_type === 'income' ? 'income' : 'expense') +
+              ' no longer counts. If it was a wage payment it is also marked voided in Staff.',
+            rpc: 'void_expense',
+            params: { p_entry_id: l.id },
+            placeholder: 'e.g. Entered twice, or wrong amount (should have been $45)'
+          });
+        });
+      }
 
       panel.replaceChildren(
         h('h2', {}, 'Accounting'),
         filter,
         card('', pnl, h('p', { class: 'hint' }, 'Stock bought in this period: ' + money(rep.purchases_total) + ' (cash spent; it becomes cost of goods sold when sold). ' +
           'Fabrication is counted when the customer pays and when materials leave stock for a job.')),
+        card('', breakdownTable),
         card('Add expense or income', entryForm),
-        card('Ledger (latest 200 in period)', table(['Date', 'Type', 'Description', 'Amount'],
+        card('Ledger (latest 200 in period)', table(['Date', 'Type', 'Category', 'Description', 'Amount', ''],
           ledger.map(function (l) {
-            return [fmtDate(l.created_at), l.entry_type.replace('_', ' '), l.description || '—',
-              h('span', { class: Number(l.amount) < 0 ? 'neg' : 'pos' }, money(l.amount))];
-          }), [3])),
+            return voidedRow([fmtDate(l.created_at), l.entry_type.replace('_', ' '),
+              l.category ? EXPENSE_CATEGORIES[l.category] || l.category : '\u2014', l.description || '—',
+              h('span', { class: Number(l.amount) < 0 ? 'neg' : 'pos' }, money(l.amount)), ledgerVoid(l)], l);
+          }), [4])),
         card('Voids log (in period)', table(['Voided', 'What', 'Originally entered', 'Reason', 'By'],
           voids.map(function (v) {
             return [fmtDate(v.voided_at), voidSubject(v), v.snapshot && v.snapshot.created_at ? fmtDate(v.snapshot.created_at) : '\u2014',
@@ -1908,6 +1977,9 @@
     }
     if (v.entity_type === 'supplier_invoice') {
       return 'Supplier invoice: ' + (s.supplier || '') + (s.invoice_no ? ' no. ' + s.invoice_no : '') + ' (' + money(s.posted_amount) + ')';
+    }
+    if (v.entity_type === 'expense') {
+      return (s.entry_type === 'income' ? 'Income: ' : 'Expense: ') + (s.description || '') + ' (' + money(Math.abs(s.amount)) + ')';
     }
     return (ADJ_LABELS[s.adjustment_type] || 'Adjustment') + ': ' + qtyUnit(s.qty, snapKind(s)) + ' ' + (s.product_name || '');
   }
@@ -3007,6 +3079,197 @@
     );
   }
 
+  // ------------------------------------------------------------------- staff
+  // Staff list with their usual pay, a "Pay wages" sheet that records each payment
+  // as a Wages expense (pay_wages), and the payment history. A wrong payment is
+  // voided through void_expense on its ledger entry.
+
+  var editingEmployee = null;
+  var staffFilter = '';
+  var staffPayLimit = 50;
+  var PAY_FREQUENCIES = { monthly: 'a month', fortnightly: 'a fortnight', weekly: 'a week', daily: 'a day' };
+  var PAY_METHODS = ['Cash', 'Bank transfer', 'EcoCash', 'InnBucks', 'Other'];
+
+  function periodKey(s) { return String(s || '').trim().toLowerCase().replace(/\s+/g, ' '); }
+  function thisMonthLabel() { var d = new Date(); return MONTHS[d.getMonth()] + ' ' + d.getFullYear(); }
+
+  function renderStaff() {
+    var payQuery = db.from('wage_payments').select('*, employees(full_name), ' + VOID_EMBED, { count: 'exact' })
+      .order('created_at', { ascending: false }).limit(staffPayLimit);
+    if (staffFilter) payQuery = payQuery.eq('employee_id', staffFilter);
+    return Promise.all([
+      db.from('employees').select('*').order('active', { ascending: false }).order('full_name'),
+      payQuery,
+      db.from('wage_payments').select('employee_id, period').is('voided_at', null).order('created_at', { ascending: false }).limit(1000)
+    ]).then(function (res) {
+      var staff = must(res[0]);
+      var payments = must(res[1]);
+      var paidKeys = {};
+      must(res[2]).forEach(function (p) { paidKeys[p.employee_id + '|' + periodKey(p.period)] = true; });
+      var active = staff.filter(function (e) { return e.active; });
+
+      panel.replaceChildren.apply(panel, [
+        h('h2', {}, 'Staff'),
+        editingEmployee ? employeeForm(editingEmployee) : null,
+        active.length ? payWagesCard(active, paidKeys) : null,
+        staffListCard(staff),
+        paymentsCard(staff, payments, res[1].count)
+      ].filter(Boolean));
+      if (editingEmployee) window.scrollTo(0, 0);
+    });
+  }
+
+  function employeeForm(e) {
+    var isNew = e === 'new';
+    var row = isNew ? {} : e;
+    var name = h('input', { type: 'text', required: true, minlength: 2, maxlength: 120, value: row.full_name || '' });
+    var title = h('input', { type: 'text', maxlength: 80, value: row.job_title || '', placeholder: 'e.g. Glass cutter' });
+    var phone = h('input', { type: 'tel', maxlength: 30, value: row.phone || '' });
+    var pay = numberInput({ min: '0', step: '0.01', value: row.pay_amount !== undefined ? row.pay_amount : '' });
+    var freq = h('select', {}, Object.keys(PAY_FREQUENCIES).map(function (k) { return h('option', { value: k }, k.charAt(0).toUpperCase() + k.slice(1)); }));
+    freq.value = row.pay_frequency || 'monthly';
+    var start = h('input', { type: 'date', value: row.start_date || '' });
+    var notes = h('textarea', { rows: '2', maxlength: 500 });
+    notes.value = row.notes || '';
+
+    var form = h('form', { onsubmit: submitHandler(function () {
+      var data = {
+        full_name: name.value.trim(),
+        job_title: title.value.trim() || null,
+        phone: phone.value.trim() || null,
+        pay_amount: parseFloat(pay.value) || 0,
+        pay_frequency: freq.value,
+        start_date: start.value || null,
+        notes: notes.value.trim() || null
+      };
+      var q = isNew ? db.from('employees').insert([data]) : db.from('employees').update(data).eq('id', row.id);
+      return q.then(must).then(function () { editingEmployee = null; });
+    }, isNew ? 'Employee added' : 'Employee updated') },
+      h('div', { class: 'form-grid' },
+        field('Full name', name), field('Job title (optional)', title), field('Phone (optional)', phone),
+        field('Usual pay ($)', pay), field('Paid', freq), field('Start date (optional)', start)),
+      field('Notes (optional)', notes),
+      h('div', { class: 'form-actions' },
+        h('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? 'Add employee' : 'Save changes'),
+        h('button', { type: 'button', class: 'btn btn-small', onclick: function () { editingEmployee = null; showTab('staff'); } }, 'Cancel')),
+      h('p', { class: 'hint' }, 'Usual pay is only a starting figure: you can change the amount each time you pay.'));
+    return card(isNew ? 'Add employee' : 'Edit ' + row.full_name, form);
+  }
+
+  function payWagesCard(active, paidKeys) {
+    var period = h('input', { type: 'text', required: true, maxlength: 60, value: thisMonthLabel() });
+    var method = h('select', {}, PAY_METHODS.map(function (m) { return h('option', { value: m }, m); }));
+    var totalEl = h('strong', {}, '');
+    var lines = active.map(function (e) {
+      var tick = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Pay ' + e.full_name, style: 'width:auto' });
+      var amount = h('input', { type: 'number', min: '0', step: '0.01', value: Number(e.pay_amount) > 0 ? e.pay_amount : '', 'aria-label': 'Amount' });
+      var note = h('input', { type: 'text', maxlength: 200, placeholder: 'e.g. includes overtime', 'aria-label': 'Note' });
+      var paid = h('span', { class: 'badge warn', hidden: true }, 'Already paid for this period');
+      return { e: e, tick: tick, amount: amount, note: note, paid: paid };
+    });
+
+    function refresh() {
+      var key = periodKey(period.value);
+      var total = 0, n = 0;
+      lines.forEach(function (l) {
+        l.paid.hidden = !paidKeys[l.e.id + '|' + key];
+        l.amount.disabled = l.note.disabled = !l.tick.checked;
+        if (l.tick.checked) { n++; total += parseFloat(l.amount.value) || 0; }
+      });
+      totalEl.textContent = 'Total: ' + money(round2(total)) + ' for ' + n + (n === 1 ? ' person' : ' people');
+    }
+    period.addEventListener('input', refresh);
+    lines.forEach(function (l) { [l.tick, l.amount].forEach(function (i) { i.addEventListener('input', refresh); }); });
+
+    var form = h('form', { onsubmit: submitHandler(function () {
+      var picked = lines.filter(function (l) { return l.tick.checked; });
+      if (!picked.length) throw new Error('Tick at least one person to pay.');
+      var bad = picked.filter(function (l) { return !(parseFloat(l.amount.value) > 0); })[0];
+      if (bad) throw new Error('Enter the amount for ' + bad.e.full_name + ', or untick them.');
+      var again = picked.filter(function (l) { return !l.paid.hidden; }).map(function (l) { return l.e.full_name; });
+      var total = round2(picked.reduce(function (s, l) { return s + parseFloat(l.amount.value); }, 0));
+      var msg = 'Record ' + money(total) + ' wages for ' + period.value.trim() + ' (' + picked.length + (picked.length === 1 ? ' person' : ' people') + ')?' +
+        (again.length ? '\n\nAlready paid for this period: ' + again.join(', ') + '. Only continue if this is an extra payment.' : '');
+      if (!window.confirm(msg)) return Promise.reject(new Error('Cancelled. Nothing was recorded.'));
+      return db.rpc('pay_wages', {
+        p_period: period.value.trim(),
+        p_method: method.value,
+        p_items: picked.map(function (l) { return { employee_id: l.e.id, amount: parseFloat(l.amount.value), note: l.note.value.trim() }; })
+      }).then(must);
+    }, 'Wages recorded') },
+      h('div', { class: 'form-grid' }, field('Pay period', period), field('Paid by', method)),
+      table(['Pay', 'Employee', 'Usual pay', 'Amount ($)', 'Note'], lines.map(function (l) {
+        return [l.tick,
+          h('div', {}, h('strong', {}, l.e.full_name), l.e.job_title ? h('div', { class: 'muted' }, l.e.job_title) : null, l.paid),
+          Number(l.e.pay_amount) > 0 ? money(l.e.pay_amount) + ' ' + PAY_FREQUENCIES[l.e.pay_frequency] : '\u2014',
+          l.amount, l.note];
+      })),
+      h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn btn-primary' }, 'Record wages'), totalEl),
+      h('p', { class: 'hint' }, 'Each payment is added to Accounting as a Wages expense. Untick anyone you are not paying now; change an amount for overtime, deductions or advances.'));
+    refresh();
+    return card('Pay wages', form);
+  }
+
+  function staffListCard(staff) {
+    return card('Staff',
+      h('div', { class: 'form-actions', style: 'margin:0 0 12px' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { editingEmployee = 'new'; showTab('staff'); } }, 'Add employee')),
+      table(['Employee', 'Phone', 'Usual pay', 'Started', 'Status', ''], staff.map(function (e) {
+        var row = [
+          h('div', {}, h('strong', {}, e.full_name), e.job_title ? h('div', { class: 'muted' }, e.job_title) : null,
+            e.notes ? h('div', { class: 'muted' }, e.notes) : null),
+          e.phone ? h('a', { href: 'tel:' + e.phone.replace(/[^\d+]/g, '') }, e.phone) : '\u2014',
+          Number(e.pay_amount) > 0 ? money(e.pay_amount) + ' ' + PAY_FREQUENCIES[e.pay_frequency] : '\u2014',
+          e.start_date ? plainDate(e.start_date) : '\u2014',
+          e.active ? h('span', { class: 'badge' }, 'Active') : h('span', { class: 'badge warn' }, 'Left'),
+          h('div', { class: 'row-actions' },
+            h('button', { type: 'button', class: 'btn btn-small', onclick: function () { editingEmployee = e; showTab('staff'); } }, 'Edit'),
+            h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+              if (e.active && !window.confirm(e.full_name + ' has left? They will no longer appear under Pay wages. Their pay history is kept.')) return;
+              db.from('employees').update({ active: !e.active }).eq('id', e.id).then(must)
+                .then(function () { toast(e.active ? e.full_name + ' marked as left' : e.full_name + ' is active again', 'ok'); return showTab('staff'); })
+                .catch(function (err) { toast(err.message, 'error'); });
+            } }, e.active ? 'Mark as left' : 'Re-activate'))
+        ];
+        if (!e.active) row.rowClass = 'muted-row';
+        return row;
+      })),
+      staff.length ? null : h('p', { class: 'hint' }, 'Add each employee once with their usual pay. Then use Pay wages every pay day.'));
+  }
+
+  function paymentsCard(staff, payments, total) {
+    var who = h('select', { onchange: function (ev) { staffFilter = ev.target.value; staffPayLimit = 50; showTab('staff'); } },
+      h('option', { value: '' }, 'Everyone'),
+      staff.map(function (e) { return h('option', { value: e.id }, e.full_name + (e.active ? '' : ' (left)')); }));
+    who.value = staffFilter;
+    var activeSum = payments.filter(function (p) { return !p.voided_at; }).reduce(function (s, p) { return s + Number(p.amount); }, 0);
+    total = total || payments.length;
+    return card('Wage payments',
+      h('div', { class: 'range' }, field('Employee', who)),
+      table(['Paid on', 'Employee', 'Period', 'Amount', 'Method / note', ''], payments.map(function (p) {
+        var name = p.employees ? p.employees.full_name : '\u2014';
+        return voidedRow([fmtDate(p.created_at), name, p.period, money(p.amount),
+          [p.method, p.note].filter(Boolean).join(' \u00b7 ') || '\u2014',
+          voidCell(p, function () {
+            openVoidDialog({
+              title: 'Wage payment',
+              details: [name + ', ' + p.period, money(p.amount) + ' paid ' + fmtDate(p.created_at)],
+              effect: 'Reverses this ' + money(p.amount) + ' Wages expense in Accounting. Then record the correct payment under Pay wages.',
+              rpc: 'void_expense',
+              params: { p_entry_id: p.entry_id },
+              placeholder: 'e.g. Wrong amount, should have been $250'
+            });
+          })], p);
+      }), [3]),
+      payments.length ? h('div', { class: 'form-actions' },
+        h('span', { class: 'muted' }, 'Showing ' + payments.length + ' of ' + total + ' \u00b7 ' + money(activeSum) + ' paid (excluding voided)'),
+        total > payments.length ? h('button', { type: 'button', class: 'btn btn-small', onclick: function () {
+          var y = window.scrollY;
+          staffPayLimit += 50;
+          showTab('staff').then(function () { window.scrollTo(0, y); });
+        } }, 'Load more') : null) : null);
+  }
+
   // ----------------------------------------------------------------- routing
 
   var TABS = {
@@ -3018,6 +3281,7 @@
     purchases: renderPurchases,
     adjustments: renderAdjustments,
     accounting: renderAccounting,
+    staff: renderStaff,
     leads: renderLeads,
     careers: renderCareers
   };
@@ -3079,7 +3343,7 @@
 
   document.getElementById('tabs').addEventListener('click', function (e) {
     var tab = e.target.getAttribute && e.target.getAttribute('data-tab');
-    if (tab) { editing = null; editingVacancy = null; showTab(tab); }
+    if (tab) { editing = null; editingVacancy = null; editingEmployee = null; showTab(tab); }
   });
 
   // ----------------------------------------------------------- app & alerts

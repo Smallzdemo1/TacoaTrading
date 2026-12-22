@@ -137,6 +137,7 @@ details[open] > .terms-summary { margin-bottom: 10px; }
 /* Voids */
 tr.voided td { color: var(--muted); }
 tr.voided td:not(:last-child) { text-decoration: line-through; }
+tr.muted-row td { color: var(--muted); }
 .void-note { max-width: 260px; font-size: .85rem; }
 .void-note .muted { margin-top: 4px; word-break: break-word; }
 .void-dialog {

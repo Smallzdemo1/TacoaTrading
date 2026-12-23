@@ -2129,3 +2129,24 @@ $$;
 
 revoke all on function public.set_purchase_date(uuid, date, text) from public, anon;
 grant execute on function public.set_purchase_date(uuid, date, text) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Public price list for the website (products.html shows "from" prices).
+-- The only inventory data visitors can read: name, type, sheet/length size and
+-- selling prices of active products that have a price. Never stock or cost.
+-- ---------------------------------------------------------------------------
+create or replace function public.public_prices()
+returns table (id uuid, product_name text, kind text, selling_price numeric, cut_price numeric,
+               sheet_width_mm integer, sheet_height_mm integer, length_mm integer)
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select i.id, i.product_name, i.kind, i.selling_price, i.cut_price, i.sheet_width_mm, i.sheet_height_mm, i.length_mm
+    from public.inventory i
+   where i.archived_at is null and i.selling_price > 0
+   order by i.product_name;
+$$;
+revoke all on function public.public_prices() from public;
+grant execute on function public.public_prices() to anon, authenticated;

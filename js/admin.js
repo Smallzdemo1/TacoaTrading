@@ -3429,6 +3429,35 @@
         } }, 'Load more') : null) : null);
   }
 
+  // ------------------------------------------------------------------ theme
+  // Light / dark. The choice is saved per device; until someone picks, it follows the device setting.
+
+  var themeMeta = document.querySelector('meta[name="theme-color"]');
+  function currentTheme() { return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'; }
+  function applyTheme(t, save) {
+    document.documentElement.setAttribute('data-theme', t);
+    if (themeMeta) themeMeta.setAttribute('content', t === 'dark' ? '#06110b' : '#0e4d2b');
+    Array.prototype.forEach.call(document.querySelectorAll('[data-theme-toggle]'), function (b) {
+      b.textContent = t === 'dark' ? '\u2600' : '\u263E';
+      b.setAttribute('aria-label', t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
+      b.title = t === 'dark' ? 'Light mode' : 'Dark mode';
+    });
+    if (save) { try { localStorage.setItem('tacoa-theme', t); } catch (e) { /* private mode */ } }
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('[data-theme-toggle]'), function (b) {
+    b.addEventListener('click', function () { applyTheme(currentTheme() === 'dark' ? 'light' : 'dark', true); });
+  });
+  if (window.matchMedia) {
+    var darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    var onDeviceChange = function (e) {
+      var saved = null;
+      try { saved = localStorage.getItem('tacoa-theme'); } catch (err) { /* ignore */ }
+      if (!saved) applyTheme(e.matches ? 'dark' : 'light', false);
+    };
+    if (darkQuery.addEventListener) darkQuery.addEventListener('change', onDeviceChange);
+  }
+  applyTheme(currentTheme(), false);
+
   // ----------------------------------------------------------------- routing
 
   var TABS = {
@@ -3555,7 +3584,7 @@
 
   function infoDialog(title, lines) {
     var dlg = h('dialog', { class: 'void-dialog' },
-      h('h3', { style: 'color:var(--primary-dark)' }, title),
+      h('h3', { style: 'color:var(--heading)' }, title),
       h('ol', { class: 'void-details' }, lines.map(function (l) { return h('li', {}, l); })),
       h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn btn-primary', onclick: function () { dlg.close(); } }, 'OK')));
     dlg.addEventListener('close', function () { dlg.remove(); });

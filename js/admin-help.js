@@ -29,7 +29,8 @@ window.TACOA_HELP = {
     ],
     tips: [
       'An orange number on the **Enquiries** or **Careers** tab shows how many are still marked "new".',
-      'After every save, a message appears at the bottom of the screen: green means it worked, red explains what to fix.'
+      'After every save, a message appears at the bottom of the screen: green means it worked, red explains what to fix.',
+      'Prefer a dark screen? Press the moon button in the top bar (or on the sign-in page). Press the sun to go back. Each phone or computer remembers its own choice.'
     ]
   },
 

@@ -79,7 +79,7 @@ Deno.serve(async (req) => {
     // The quote content always comes from the database, never from the request.
     const { data: quote, error: quoteError } = await admin
       .from('quotes')
-      .select('id, quote_no, customer_name, notes, valid_until, total_amount, status, created_at, quote_items(description, detail, qty, unit_price, total_amount, inventory(kind))')
+      .select('id, quote_no, customer_name, notes, valid_until, total_amount, delivery_fee, status, created_at, quote_items(description, detail, qty, unit_price, total_amount, inventory(kind))')
       .eq('id', quoteId)
       .single();
     if (quoteError || !quote) return json(404, { ok: false, error: 'Quote not found.' });
@@ -95,7 +95,13 @@ Deno.serve(async (req) => {
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyUnit(l.qty, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${priceUnit(l.unit_price, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.total_amount)}</td>
-      </tr>`).join('');
+      </tr>`).join('') + (Number(quote.delivery_fee) > 0 ? `
+      <tr>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7">Delivery</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">1</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(quote.delivery_fee)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(quote.delivery_fee)}</td>
+      </tr>` : '');
 
     const html = `
       <div style="font-family:Arial,sans-serif;font-size:15px;color:#1a1a1a;max-width:640px">
@@ -125,6 +131,7 @@ Deno.serve(async (req) => {
       `Quote ${quoteNo} - valid until ${validText}`,
       '',
       ...lines.map((l) => `${l.description}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
+      ...(Number(quote.delivery_fee) > 0 ? [`Delivery: ${money(quote.delivery_fee)}`] : []),
       '',
       `Total: ${money(quote.total_amount)}`,
       quote.notes ? `\nNotes: ${quote.notes}` : ''

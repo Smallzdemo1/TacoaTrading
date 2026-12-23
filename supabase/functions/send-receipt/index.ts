@@ -85,7 +85,7 @@ Deno.serve(async (req) => {
     // The receipt content always comes from the database, never from the request.
     const { data: receipt, error: receiptError } = await admin
       .from('receipts')
-      .select('id, receipt_no, customer_name, total_amount, created_at, voided_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind, colour))')
+      .select('id, receipt_no, customer_name, total_amount, delivery_fee, created_at, voided_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind, colour))')
       .eq('id', receiptId)
       .single();
     if (receiptError || !receipt) return json(404, { ok: false, error: 'Receipt not found.' });
@@ -105,7 +105,13 @@ Deno.serve(async (req) => {
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyUnit(l.qty_sold, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${priceUnit(l.unit_price, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.total_amount)}</td>
-      </tr>`).join('');
+      </tr>`).join('') + (Number(receipt.delivery_fee) > 0 ? `
+      <tr>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7">Delivery</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">1</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(receipt.delivery_fee)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(receipt.delivery_fee)}</td>
+      </tr>` : '');
 
     const html = `
       <div style="font-family:Arial,sans-serif;font-size:15px;color:#1a1a1a;max-width:640px">
@@ -134,6 +140,7 @@ Deno.serve(async (req) => {
       `Receipt ${receiptNo} - ${dateText}`,
       '',
       ...lines.map((l) => `${itemName(l.inventory)}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty_sold, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
+      ...(Number(receipt.delivery_fee) > 0 ? [`Delivery: ${money(receipt.delivery_fee)}`] : []),
       '',
       `Total: ${money(receipt.total_amount)}`
     ].join('\n');

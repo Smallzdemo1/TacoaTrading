@@ -85,7 +85,7 @@ alter table public.inventory add constraint inventory_stock_nonneg check (stock_
 
 alter table public.accounting_entries drop constraint if exists accounting_entries_entry_type_check;
 alter table public.accounting_entries add constraint accounting_entries_entry_type_check
-  check (entry_type in ('sale', 'purchase', 'breakage', 'loss', 'manual_adjustment', 'expense', 'income', 'job_payment'));
+  check (entry_type in ('sale', 'purchase', 'breakage', 'loss', 'manual_adjustment', 'expense', 'income', 'job_payment', 'delivery'));
 
 -- Cost per sqm at the time of a breakage/loss, so a void reverses the exact write-off.
 alter table public.stock_adjustments add column if not exists unit_cost numeric(12,2);
@@ -199,6 +199,8 @@ create table if not exists public.job_payments (
 );
 
 create index if not exists idx_jobs_created_at on public.jobs(created_at desc);
+alter table public.job_lines drop constraint if exists job_lines_line_type_check;
+alter table public.job_lines add constraint job_lines_line_type_check check (line_type in ('item', 'installation', 'delivery', 'other'));
 create index if not exists idx_job_lines_job on public.job_lines(job_id, position);
 create index if not exists idx_job_materials_job on public.job_materials(job_id);
 create index if not exists idx_job_payments_job on public.job_payments(job_id, created_at);
@@ -333,11 +335,18 @@ $$;
 
 -- A whole receipt in one transaction: every line is recorded (stock out, ledger entry)
 -- or none are. p_items = [{"product_id": "...", "qty": 2.5, "unit_price": 4.5}, ...]
+-- An optional delivery fee is added to the total and booked as 'delivery' revenue.
+alter table public.receipts add column if not exists delivery_fee numeric(12,2) not null default 0;
+alter table public.receipts drop constraint if exists receipts_delivery_fee_check;
+alter table public.receipts add constraint receipts_delivery_fee_check check (delivery_fee >= 0);
+
+drop function if exists public.record_sale_receipt(jsonb, text, text, text);
 create or replace function public.record_sale_receipt(
   p_items jsonb,
   p_customer text default null,
   p_phone text default null,
-  p_email text default null
+  p_email text default null,
+  p_delivery_fee numeric default 0
 )
 returns uuid
 language plpgsql
@@ -348,20 +357,22 @@ declare
   v_receipt public.receipts%rowtype;
   v_item jsonb;
   v_total numeric(12,2);
+  v_fee numeric(12,2) := round(coalesce(p_delivery_fee, 0), 2);
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
     raise exception 'Add at least one item';
   end if;
   if jsonb_array_length(p_items) > 50 then raise exception 'Too many items on one receipt'; end if;
+  if v_fee < 0 then raise exception 'The delivery fee cannot be negative'; end if;
 
   select coalesce(sum(round(round((i ->> 'qty')::numeric, 2) * (i ->> 'unit_price')::numeric, 2)), 0)
     into v_total
     from jsonb_array_elements(p_items) as i;
 
-  insert into public.receipts (customer_name, customer_phone, customer_email, total_amount, created_by)
+  insert into public.receipts (customer_name, customer_phone, customer_email, total_amount, delivery_fee, created_by)
   values (nullif(trim(p_customer), ''), nullif(trim(p_phone), ''), nullif(lower(trim(p_email)), ''),
-          v_total, auth.jwt() ->> 'email')
+          v_total + v_fee, v_fee, auth.jwt() ->> 'email')
   returning * into v_receipt;
 
   for v_item in select * from jsonb_array_elements(p_items) loop
@@ -373,6 +384,11 @@ begin
       v_receipt.id,
       v_item ->> 'detail');
   end loop;
+
+  if v_fee > 0 then
+    insert into public.accounting_entries (entry_type, amount, description)
+    values ('delivery', v_fee, format('Delivery fee: receipt TAC-%s', lpad(v_receipt.receipt_no::text, 6, '0')));
+  end if;
 
   return v_receipt.id;
 end;
@@ -668,6 +684,11 @@ begin
   insert into public.accounting_entries (entry_type, amount, description)
   values ('sale', -v_total,
           format('VOID receipt TAC-%s. Reason: %s', lpad(v_r.receipt_no::text, 6, '0'), v_reason));
+  if v_r.delivery_fee > 0 then
+    insert into public.accounting_entries (entry_type, amount, description)
+    values ('delivery', -v_r.delivery_fee,
+            format('VOID delivery fee: receipt TAC-%s. Reason: %s', lpad(v_r.receipt_no::text, 6, '0'), v_reason));
+  end if;
 
   return v_void.id;
 end;
@@ -820,7 +841,7 @@ begin
 
   for v_item in select * from jsonb_array_elements(p_lines) loop
     v_type := coalesce(nullif(v_item ->> 'line_type', ''), 'item');
-    if v_type not in ('item', 'installation', 'other') then raise exception 'Invalid line type'; end if;
+    if v_type not in ('item', 'installation', 'delivery', 'other') then raise exception 'Invalid line type'; end if;
     v_desc := nullif(left(trim(v_item ->> 'description'), 200), '');
     if v_desc is null then raise exception 'Every item needs a description'; end if;
     v_qty := round((v_item ->> 'qty')::numeric, 2);
@@ -1063,7 +1084,8 @@ returns table (
   gross_profit numeric,
   net_profit numeric,
   job_revenue_total numeric,
-  job_materials_total numeric
+  job_materials_total numeric,
+  delivery_total numeric
 )
 language sql
 stable
@@ -1082,7 +1104,8 @@ as $$
     select
       coalesce(-sum(amount) filter (where entry_type in ('breakage', 'loss')), 0) as w,
       coalesce(-sum(amount) filter (where entry_type = 'expense'), 0) as e,
-      coalesce(sum(amount) filter (where entry_type = 'income'), 0) as i
+      coalesce(sum(amount) filter (where entry_type = 'income'), 0) as i,
+      coalesce(sum(amount) filter (where entry_type = 'delivery'), 0) as d
     from public.accounting_entries
     where (p_from is null or created_at >= p_from) and (p_to is null or created_at < p_to)
   ),
@@ -1104,9 +1127,9 @@ as $$
     where issued_at is not null and (p_from is null or issued_at >= p_from) and (p_to is null or issued_at < p_to)
   )
   select s.r, s.c, a.w, a.e, a.i, p.t,
-         s.r - s.c - a.w + jp.r - jm.c,
-         s.r - s.c - a.w + jp.r - jm.c - a.e + a.i,
-         jp.r, jm.c
+         s.r - s.c - a.w + jp.r - jm.c + a.d,
+         s.r - s.c - a.w + jp.r - jm.c + a.d - a.e + a.i,
+         jp.r, jm.c, a.d
   from s, a, p, jp, jm;
 $$;
 
@@ -1114,7 +1137,7 @@ $$;
 -- Only signed-in users may call the functions (and each also checks is_admin()).
 -- ---------------------------------------------------------------------------
 revoke all on function public.record_sale(uuid, numeric, numeric, text, uuid, text) from public, anon;
-revoke all on function public.record_sale_receipt(jsonb, text, text, text) from public, anon;
+revoke all on function public.record_sale_receipt(jsonb, text, text, text, numeric) from public, anon;
 revoke all on function public.record_purchase(uuid, numeric, numeric, text, date) from public, anon;
 revoke all on function public.record_adjustment(uuid, text, numeric, text) from public, anon;
 revoke all on function public.record_expense(text, numeric, text, text, date, text) from public, anon;
@@ -1131,7 +1154,7 @@ revoke all on function public.void_job_payment(uuid, text) from public, anon;
 revoke all on function public.issue_job_material(uuid) from public, anon, authenticated;
 
 grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid, text) to authenticated;
-grant execute on function public.record_sale_receipt(jsonb, text, text, text) to authenticated;
+grant execute on function public.record_sale_receipt(jsonb, text, text, text, numeric) to authenticated;
 grant execute on function public.record_purchase(uuid, numeric, numeric, text, date) to authenticated;
 grant execute on function public.record_adjustment(uuid, text, numeric, text) to authenticated;
 grant execute on function public.record_expense(text, numeric, text, text, date, text) to authenticated;
@@ -1194,6 +1217,9 @@ create table if not exists public.quote_items (
   total_amount numeric(12,2) not null
 );
 alter table public.quote_items add column if not exists detail text;
+alter table public.quotes add column if not exists delivery_fee numeric(12,2) not null default 0;
+alter table public.quotes drop constraint if exists quotes_delivery_fee_check;
+alter table public.quotes add constraint quotes_delivery_fee_check check (delivery_fee >= 0);
 create index if not exists idx_quote_items_quote on public.quote_items(quote_id);
 create index if not exists idx_quotes_created_at on public.quotes(created_at desc);
 
@@ -1216,6 +1242,7 @@ create policy "Admins insert quote items" on public.quote_items for insert to au
 revoke update on public.quotes from anon, authenticated;
 grant update (status, receipt_id, emailed_at) on public.quotes to authenticated;
 
+drop function if exists public.create_quote(jsonb, text, text, text, integer, text, uuid);
 create or replace function public.create_quote(
   p_items jsonb,
   p_customer text default null,
@@ -1223,7 +1250,8 @@ create or replace function public.create_quote(
   p_email text default null,
   p_valid_days integer default 14,
   p_notes text default null,
-  p_lead_id uuid default null
+  p_lead_id uuid default null,
+  p_delivery_fee numeric default 0
 )
 returns uuid
 language plpgsql
@@ -1237,6 +1265,7 @@ declare
   v_qty numeric;
   v_price numeric;
   v_total numeric(12,2) := 0;
+  v_fee numeric(12,2) := round(coalesce(p_delivery_fee, 0), 2);
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
@@ -1246,6 +1275,7 @@ begin
   if p_valid_days is null or p_valid_days < 1 or p_valid_days > 365 then
     raise exception 'Validity must be between 1 and 365 days';
   end if;
+  if v_fee < 0 then raise exception 'The delivery fee cannot be negative'; end if;
 
   select coalesce(sum(round(round((i ->> 'qty')::numeric, 2) * round((i ->> 'unit_price')::numeric, 2), 2)), 0)
     into v_total
@@ -1258,9 +1288,9 @@ begin
     if v_price is null or v_price < 0 then raise exception 'Price cannot be negative'; end if;
   end loop;
 
-  insert into public.quotes (lead_id, customer_name, customer_phone, customer_email, notes, valid_until, total_amount, created_by)
+  insert into public.quotes (lead_id, customer_name, customer_phone, customer_email, notes, valid_until, total_amount, delivery_fee, created_by)
   values (p_lead_id, nullif(trim(p_customer), ''), nullif(trim(p_phone), ''), nullif(lower(trim(p_email)), ''),
-          nullif(trim(p_notes), ''), current_date + p_valid_days, v_total, auth.jwt() ->> 'email')
+          nullif(trim(p_notes), ''), current_date + p_valid_days, v_total + v_fee, v_fee, auth.jwt() ->> 'email')
   returning * into v_quote;
 
   for v_item in select * from jsonb_array_elements(p_items) loop
@@ -1303,7 +1333,7 @@ begin
   select jsonb_agg(jsonb_build_object('product_id', product_id, 'qty', qty, 'unit_price', unit_price, 'detail', detail))
     into v_items from public.quote_items where quote_id = p_quote_id;
 
-  v_receipt := public.record_sale_receipt(v_items, v_q.customer_name, v_q.customer_phone, v_q.customer_email);
+  v_receipt := public.record_sale_receipt(v_items, v_q.customer_name, v_q.customer_phone, v_q.customer_email, v_q.delivery_fee);
   update public.quotes set status = 'accepted', receipt_id = v_receipt where id = p_quote_id;
   return v_receipt;
 end;
@@ -1322,10 +1352,10 @@ begin
 end;
 $$;
 
-revoke all on function public.create_quote(jsonb, text, text, text, integer, text, uuid) from public, anon;
+revoke all on function public.create_quote(jsonb, text, text, text, integer, text, uuid, numeric) from public, anon;
 revoke all on function public.accept_quote(uuid) from public, anon;
 revoke all on function public.decline_quote(uuid) from public, anon;
-grant execute on function public.create_quote(jsonb, text, text, text, integer, text, uuid) to authenticated;
+grant execute on function public.create_quote(jsonb, text, text, text, integer, text, uuid, numeric) to authenticated;
 grant execute on function public.accept_quote(uuid) to authenticated;
 grant execute on function public.decline_quote(uuid) to authenticated;
 

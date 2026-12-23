@@ -120,11 +120,12 @@ window.TACOA_HELP = {
     tasks: [
       { title: 'Record a sale', steps: [
         'Enter the customer name, phone and email. All are optional; leave them blank for a walk-in customer. The phone is needed to send the receipt on WhatsApp.',
-        'Under **Items**, choose the **Product**.',
+        'Under **Items**, tap the product tile. Type in **Search products** (e.g. grey 4) or tap **Glass**, **Aluminium profiles** or **Accessories** to find it quickly. Pressing Enter in the search picks the first match.',
         'Choose how it is **Sold as**: whole sheets or cut to size (glass), full lengths or cut to length (profiles). Accessories are sold in pieces.',
         'Enter the number of sheets, lengths or pieces, or the cut size in mm and the number of pieces.',
         'The price fills in from Inventory. Change it only if you agreed a different price. The line underneath shows the quantity and amount.',
         'Press **Add item**. Repeat for every item. Press **Remove** to take an item off.',
+        'If you are delivering, enter the **Delivery fee**. It shows as its own line on the receipt and is added to the total.',
         'Check the **Total**, then press **Complete sale & create receipt**.'
       ] },
       { title: 'Give the customer the receipt', steps: [
@@ -156,7 +157,8 @@ window.TACOA_HELP = {
       { title: 'Create a quote', steps: [
         'Enter the customer name, phone and email, and how many days the quote is **Valid for**.',
         'Add the items exactly as in Sales, then press **Add item** for each.',
-        'Add **Notes** if needed (delivery, cutting, payment terms). They are printed on the quote.',
+        'Enter a **Delivery fee** if you will deliver. It is shown as its own line and carried onto the receipt when the customer pays.',
+        'Add **Notes** if needed (cutting, payment terms). They are printed on the quote.',
         'Press **Create quote**.'
       ] },
       { title: 'Send the quote', steps: [
@@ -184,7 +186,7 @@ window.TACOA_HELP = {
     tasks: [
       { title: 'Create a job and quote', steps: [
         'Enter a **Job title** (e.g. Kitchen windows and sliding door), the customer details and the site address.',
-        'Under **What the customer pays for**, add each window, door, installation or extra with its size, colour, quantity and **Price each**. Press **Add item** for each.',
+        'Under **What the customer pays for**, add each window, door, installation, **Delivery** or extra with its size, colour, quantity and **Price each**. Press **Add item** for each.',
         'Under **Materials and labour**, list the profiles, glass and accessories the job will use, and the labour cost. The customer never sees this part; it works out your estimated profit.',
         'Press **Create job & quote**, then send it with **Download quote PDF** or **Send on WhatsApp**.'
       ] },

@@ -123,6 +123,63 @@
     return products.filter(function (p) { return p.id === id; })[0];
   }
 
+  // Shop-till style product tiles above the "add a line" row: tap a tile to choose it.
+  // Search and type chips narrow the list; the dropdown below stays in step for anyone who prefers it.
+  function productPicker(select, stockLeft, withPrice) {
+    var filterKind = '';
+    var search = h('input', { type: 'search', placeholder: 'Search products (e.g. grey 4)', 'aria-label': 'Search products' });
+    var chips = h('div', { class: 'picker-chips' });
+    var grid = h('div', { class: 'picker-grid', role: 'listbox', 'aria-label': 'Products' });
+
+    function drawChips() {
+      chips.replaceChildren.apply(chips, [['', 'All']].concat(Object.keys(KIND_GROUPS).map(function (k) { return [k, KIND_GROUPS[k]]; }))
+        .map(function (c) {
+          return h('button', { type: 'button', class: 'chip' + (filterKind === c[0] ? ' on' : ''), onclick: function () {
+            filterKind = c[0]; drawChips(); draw();
+          } }, c[1]);
+        }));
+    }
+
+    function draw() {
+      var words = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+      var list = products.filter(function (p) {
+        if (p.archived_at) return false;
+        if (filterKind && (p.kind || 'glass') !== filterKind) return false;
+        var text = (productName(p) + ' ' + p.category).toLowerCase();
+        return words.every(function (w) { return text.indexOf(w) > -1; });
+      });
+      grid.replaceChildren.apply(grid, list.length ? list.map(function (p) {
+        var k = p.kind || 'glass';
+        var left = stockLeft ? stockLeft(p) : Number(p.stock_on_hand);
+        var out = stockLeft && !(left > 0);
+        return h('button', { type: 'button', role: 'option', 'aria-selected': select.value === p.id ? 'true' : 'false',
+          class: 'tile tile-' + k + (select.value === p.id ? ' on' : '') + (out ? ' out' : ''),
+          onclick: function () {
+            select.value = p.id;
+            select.dispatchEvent(new Event('change'));
+          } },
+          h('span', { class: 'tile-name' }, productName(p)),
+          h('span', { class: 'tile-meta' }, out ? 'Out of stock' : qtyUnit(Math.max(left, 0), k)),
+          withPrice && Number(p.selling_price) > 0 ? h('span', { class: 'tile-meta' }, priceUnit(p.selling_price, k)) : null);
+      }) : [h('p', { class: 'empty' }, 'No products match.')]);
+    }
+
+    search.addEventListener('input', draw);
+    search.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      var first = grid.querySelector('.tile');
+      if (first) first.click();
+    });
+    drawChips();
+    draw();
+    return {
+      el: h('div', { class: 'picker' }, h('div', { class: 'picker-bar' }, search, chips), grid),
+      sync: draw,
+      focus: function () { search.focus(); }
+    };
+  }
+
   // The "add a line" row shared by Sales, Quotes and fabrication jobs.
   // Glass (sqm): whole sheets at the selling price or cut to size at the cut price.
   // Aluminium profiles (m): full lengths at the selling price or cut to length at the cut price.
@@ -262,10 +319,16 @@
       product.value = ''; count.value = '1'; width.value = ''; height.value = ''; pieces.value = '1'; price.value = '';
       setModes();
       refresh();
-      product.focus();
+      picker.sync();
+      picker.focus();
     }
 
-    product.addEventListener('change', function () { setModes(); defaultPrice(); refresh(); });
+    var picker = productPicker(product, stockLeft, withPrice);
+    product.addEventListener('change', function () {
+      setModes(); defaultPrice(); refresh(); picker.sync();
+      var first = [fCount, fWidth].filter(function (f) { return f.style.display !== 'none'; })[0];
+      if (first) { var inp = first.querySelector('input'); inp.focus(); inp.select(); }
+    });
     mode.addEventListener('change', function () { defaultPrice(); refresh(); });
     [count, width, height, pieces, price].forEach(function (el) {
       el.addEventListener('input', refresh);
@@ -273,6 +336,7 @@
     });
 
     var el = h('div', {},
+      picker.el,
       h('div', { class: 'form-grid' },
         field('Product', product), fMode, fCount, fWidth, fHeight, fPieces, fPrice,
         h('div', {}, h('button', { type: 'button', class: 'btn btn-small', onclick: add }, withPrice ? 'Add item' : 'Add material'))),
@@ -750,7 +814,15 @@
 
   var cart = [];            // [{ product_id, name, qty, price }]
   var viewingReceipt = null;
-  var saleDraft = { name: '', phone: '', email: '' };
+  var saleDraft = { name: '', phone: '', email: '', delivery: '' };
+
+  // A delivery fee shown as its own line on receipts, quotes and their PDFs.
+  function deliveryLine(fee) {
+    return Number(fee) > 0 ? [{ name: 'Delivery', qtyText: '1', priceText: money(fee), amount: Number(fee) }] : [];
+  }
+  function deliveryRow(fee) {
+    return Number(fee) > 0 ? [['Delivery', '1', money(fee), money(fee)]] : [];
+  }
 
   function receiptNo(n) { return 'TAC-' + String(n).padStart(6, '0'); }
 
@@ -774,7 +846,7 @@
       who: [r.customer_name || 'Walk-in customer', r.customer_phone, r.customer_email].filter(Boolean),
       lines: (r.sales || []).map(function (s) {
         return { name: s.inventory ? productName(s.inventory) : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount, kind: s.inventory ? s.inventory.kind : null };
-      }),
+      }).concat(deliveryLine(r.delivery_fee)),
       total: r.total_amount,
       footer: ['Thank you for your business. Please keep this receipt as proof of purchase.'],
       fileName: receiptPdfName(r),
@@ -922,7 +994,7 @@
     var rows = lines.map(function (s) {
       var k = s.inventory ? s.inventory.kind : null;
       return [itemLabel(s.inventory ? productName(s.inventory) : '\u2014', s.detail), qtyUnit(s.qty_sold, k), priceUnit(s.unit_price, k), money(s.total_amount)];
-    });
+    }).concat(deliveryRow(r.delivery_fee));
     var totalRow = ['Total', '', '', money(r.total_amount)];
     totalRow.rowClass = 'total';
     rows.push(totalRow);
@@ -949,7 +1021,8 @@
         details: [receiptNo(r.receipt_no) + ' \u00b7 ' + fmtDate(r.created_at), (r.customer_name || 'Walk-in customer'),
           lines.length + (lines.length === 1 ? ' item' : ' items') + ', total ' + money(r.total_amount)],
         effect: 'Puts every item on this receipt back into stock and takes ' + money(r.total_amount) +
-          ' off sales. The receipt is kept but marked VOID, and can no longer be emailed.',
+          ' off sales' + (Number(r.delivery_fee) > 0 ? ' (including the ' + money(r.delivery_fee) + ' delivery fee)' : '') +
+          '. The receipt is kept but marked VOID, and can no longer be emailed.',
         rpc: 'void_receipt',
         params: { p_receipt_id: r.id }
       });
@@ -998,6 +1071,8 @@
 
       var cartBox = h('div', {});
       var total = h('strong', {}, money(0));
+      var delivery = h('input', { type: 'number', min: '0', step: '0.01', placeholder: '0.00', value: saleDraft.delivery || '' });
+      delivery.addEventListener('input', function () { saleDraft.delivery = delivery.value; redrawCart(); });
 
       var entry = itemEntry(function (item) {
         cart.push(item);
@@ -1016,7 +1091,7 @@
           return [itemLabel(c.name, c.detail), qtyUnit(c.qty, c.kind), priceUnit(c.price, c.kind), money(amount),
             h('button', { type: 'button', class: 'btn btn-small', onclick: function () { cart.splice(i, 1); redrawCart(); } }, 'Remove')];
         });
-        total.textContent = money(sum);
+        total.textContent = money(sum + (parseFloat(delivery.value) > 0 ? parseFloat(delivery.value) : 0));
         cartBox.replaceChildren(cart.length
           ? table(['Item', 'Qty', 'Price', 'Amount', ''], rows, [1, 2, 3])
           : h('p', { class: 'empty' }, 'No items added yet.'));
@@ -1024,13 +1099,15 @@
 
       var form = h('form', { onsubmit: submitHandler(function () {
         if (!cart.length) throw new Error('Add at least one item to the sale.');
+        var fee = parseFloat(delivery.value) || 0;
+        if (fee < 0) throw new Error('The delivery fee cannot be negative.');
         var items = cart.map(function (c) { return { product_id: c.product_id, qty: c.qty, unit_price: c.price, detail: c.detail }; });
         return db.rpc('record_sale_receipt', {
-          p_items: items, p_customer: customer.value, p_phone: phone.value, p_email: email.value
+          p_items: items, p_customer: customer.value, p_phone: phone.value, p_email: email.value, p_delivery_fee: fee
         }).then(must).then(function (id) {
           viewingReceipt = id;
           cart = [];
-          saleDraft = { name: '', phone: '', email: '' };
+          saleDraft = { name: '', phone: '', email: '', delivery: '' };
         });
       }, 'Sale recorded. Receipt ready below.') },
         h('div', { class: 'form-grid' },
@@ -1038,6 +1115,7 @@
         h('h3', { style: 'margin-top:18px' }, 'Items'),
         entry,
         cartBox,
+        h('div', { class: 'form-grid', style: 'margin-top:12px' }, field('Delivery fee ($, optional)', delivery)),
         h('div', { class: 'form-actions' },
           h('button', { type: 'submit', class: 'btn btn-primary' }, 'Complete sale & create receipt'),
           h('span', {}, 'Total: ', total))
@@ -1924,6 +2002,7 @@
       var pnl = table(['Profit & loss', 'Amount'], [
         line('Counter sales revenue', rep.revenue_total),
         line('Less: cost of goods sold', -rep.cogs_total),
+        line('Delivery fees charged', rep.delivery_total || 0),
         line('Fabrication payments received', rep.job_revenue_total),
         line('Less: fabrication materials used', -rep.job_materials_total),
         line('Less: breakages and losses', -rep.writeoffs_total),
@@ -2194,11 +2273,11 @@
 
   var quoteItems = [];      // [{ product_id, name, qty, price }]
   var viewingQuote = null;
-  var quoteDraft = { name: '', phone: '', email: '', days: '14', notes: '', leadId: null, leadMessage: '' };
+  var quoteDraft = { name: '', phone: '', email: '', days: '14', notes: '', delivery: '', leadId: null, leadMessage: '' };
 
   function resetQuoteDraft() {
     quoteItems = [];
-    quoteDraft = { name: '', phone: '', email: '', days: '14', notes: '', leadId: null, leadMessage: '' };
+    quoteDraft = { name: '', phone: '', email: '', days: '14', notes: '', delivery: '', leadId: null, leadMessage: '' };
   }
 
   function quoteNo(n) { return 'QUO-' + String(n).padStart(6, '0'); }
@@ -2223,7 +2302,7 @@
       who: [q.customer_name || 'Customer', q.customer_phone, q.customer_email].filter(Boolean),
       lines: (q.quote_items || []).map(function (i) {
         return { name: i.description, detail: i.detail, qty: i.qty, price: i.unit_price, amount: i.total_amount, kind: i.inventory ? i.inventory.kind : null };
-      }),
+      }).concat(deliveryLine(q.delivery_fee)),
       total: q.total_amount,
       footer: footer,
       terms: termsLines('terms_quote'),
@@ -2245,7 +2324,7 @@
     var rows = (q.quote_items || []).map(function (i) {
       var k = i.inventory ? i.inventory.kind : null;
       return [itemLabel(i.description, i.detail), qtyUnit(i.qty, k), priceUnit(i.unit_price, k), money(i.total_amount)];
-    });
+    }).concat(deliveryRow(q.delivery_fee));
     var totalRow = ['Total', '', '', money(q.total_amount)];
     totalRow.rowClass = 'total';
     rows.push(totalRow);
@@ -2331,6 +2410,8 @@
 
       var itemsBox = h('div', {});
       var total = h('strong', {}, money(0));
+      var delivery = h('input', { type: 'number', min: '0', step: '0.01', placeholder: '0.00', value: quoteDraft.delivery || '' });
+      delivery.addEventListener('input', function () { quoteDraft.delivery = delivery.value; redraw(); });
 
       // Quotes don't check or reserve stock; that happens when the sale is recorded.
       var entry = itemEntry(function (item) {
@@ -2346,7 +2427,7 @@
           return [itemLabel(c.name, c.detail), qtyUnit(c.qty, c.kind), priceUnit(c.price, c.kind), money(amount),
             h('button', { type: 'button', class: 'btn btn-small', onclick: function () { quoteItems.splice(i, 1); redraw(); } }, 'Remove')];
         });
-        total.textContent = money(sum);
+        total.textContent = money(sum + (parseFloat(delivery.value) > 0 ? parseFloat(delivery.value) : 0));
         itemsBox.replaceChildren(quoteItems.length
           ? table(['Item', 'Qty', 'Price', 'Amount', ''], rows, [1, 2, 3])
           : h('p', { class: 'empty' }, 'No items added yet.'));
@@ -2354,10 +2435,12 @@
 
       var form = h('form', { onsubmit: submitHandler(function () {
         if (!quoteItems.length) throw new Error('Add at least one item to the quote.');
+        var fee = parseFloat(delivery.value) || 0;
+        if (fee < 0) throw new Error('The delivery fee cannot be negative.');
         var items = quoteItems.map(function (c) { return { product_id: c.product_id, qty: c.qty, unit_price: c.price, detail: c.detail }; });
         return db.rpc('create_quote', {
           p_items: items, p_customer: customer.value, p_phone: phone.value, p_email: email.value,
-          p_valid_days: parseInt(days.value, 10), p_notes: notes.value, p_lead_id: quoteDraft.leadId
+          p_valid_days: parseInt(days.value, 10), p_notes: notes.value, p_lead_id: quoteDraft.leadId, p_delivery_fee: fee
         }).then(must).then(function (id) {
           viewingQuote = id;
           resetQuoteDraft();
@@ -2372,6 +2455,7 @@
         h('h3', { style: 'margin-top:18px' }, 'Items'),
         entry,
         itemsBox,
+        h('div', { class: 'form-grid', style: 'margin-top:12px' }, field('Delivery fee ($, optional)', delivery)),
         field('Notes (shown on the quote)', notes),
         h('div', { class: 'form-actions' },
           h('button', { type: 'submit', class: 'btn btn-primary' }, 'Create quote'),
@@ -2409,7 +2493,7 @@
     quote: 'Quote', accepted: 'Accepted', in_production: 'In production',
     ready: 'Ready', completed: 'Completed', cancelled: 'Cancelled'
   };
-  var LINE_TYPES = { item: 'Window / door / item', installation: 'Installation', other: 'Other (transport, extras\u2026)' };
+  var LINE_TYPES = { item: 'Window / door / item', installation: 'Installation', delivery: 'Delivery', other: 'Other (extras\u2026)' };
   var PAY_METHODS = ['Cash', 'EcoCash', 'Bank transfer', 'Card', 'Other'];
 
   var viewingJob = null;
@@ -2699,6 +2783,7 @@
       var item = lType.value === 'item';
       [fW, fH, fColour].forEach(function (f) { f.style.display = item ? '' : 'none'; });
       if (lType.value === 'installation' && !lDesc.value) lDesc.value = 'Installation';
+      if (lType.value === 'delivery' && !lDesc.value) lDesc.value = 'Delivery';
     }
     lType.addEventListener('change', lineLayout);
     function addLine() {

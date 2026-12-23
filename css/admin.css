@@ -149,6 +149,28 @@ tr.muted-row td { color: var(--muted); }
 .void-dialog .void-details { margin: 0 0 6px; padding-left: 18px; }
 .void-dialog .field { margin-top: 14px; }
 .void-dialog .form-error { margin-top: 10px; }
+
+/* Product tiles (Sales, Quotes, job materials) */
+.picker { margin-bottom: 14px; }
+.picker-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+.picker-bar input[type=search] { flex: 1 1 220px; width: auto; }
+.picker-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--border); background: var(--white); border-radius: 999px; padding: 6px 12px; font: inherit; font-size: .85rem; cursor: pointer; }
+.chip.on { background: var(--primary-dark); border-color: var(--primary-dark); color: var(--white); }
+.picker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; max-height: 340px; overflow-y: auto; padding: 2px; }
+.tile {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 4px; min-height: 76px; text-align: left;
+  padding: 10px; border: 1px solid var(--border); border-left-width: 5px; border-radius: 10px; background: var(--white);
+  font: inherit; color: var(--text); cursor: pointer;
+}
+.tile:hover { background: var(--primary-pale); }
+.tile.on { outline: 3px solid var(--primary); outline-offset: -1px; background: var(--primary-pale); }
+.tile.out { opacity: .5; }
+.tile-glass { border-left-color: #4f9bd1; }
+.tile-profile { border-left-color: #9aa5b1; }
+.tile-accessory { border-left-color: #e0a526; }
+.tile-name { font-weight: 600; line-height: 1.2; }
+.tile-meta { font-size: .78rem; color: var(--muted); }
 .plain-dialog { width: min(640px, 94vw); }
 .plain-dialog h3 { color: var(--primary-dark); }
 
@@ -201,6 +223,7 @@ tr.muted-row td { color: var(--muted); }
   .btn { min-height: 44px; }
   .btn-small { min-height: 40px; padding: 8px 12px; }
   .form-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+  .picker-grid { grid-template-columns: repeat(2, 1fr); max-height: 300px; }
   .form-actions .btn-primary { flex: 1 1 auto; }
   .range .field { min-width: 0; flex: 1 1 140px; }
 

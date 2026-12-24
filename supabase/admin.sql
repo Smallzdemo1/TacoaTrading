@@ -2150,3 +2150,23 @@ as $$
 $$;
 revoke all on function public.public_prices() from public;
 grant execute on function public.public_prices() to anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Emails sent to applicants from the Careers tab (e.g. rejection letters) via
+-- the reply-application edge function (service role). Admins can read; nobody
+-- can edit or delete. Removed with the application.
+-- ---------------------------------------------------------------------------
+create table if not exists public.application_messages (
+  id uuid primary key default gen_random_uuid(),
+  application_id uuid not null references public.job_applications(id) on delete cascade,
+  kind text not null default 'message' check (kind in ('message', 'rejection')),
+  sent_by text not null,
+  to_email text not null,
+  subject text not null,
+  body text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists idx_application_messages_app on public.application_messages(application_id, created_at);
+alter table public.application_messages enable row level security;
+drop policy if exists "Admins read application messages" on public.application_messages;
+create policy "Admins read application messages" on public.application_messages for select to authenticated using (public.is_admin());

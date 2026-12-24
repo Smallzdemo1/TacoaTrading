@@ -3109,10 +3109,78 @@
       .catch(function (err) { toast(err.message || 'Could not delete the application.', 'error'); });
   }
 
+  function rejectionText(a) {
+    return 'Dear ' + firstName(a.full_name) + ',\n\n' +
+      'Thank you for your interest in the ' + a.vacancy_title + ' position at Tacoa General Trading and for the time you took to apply.\n\n' +
+      'After careful consideration, we regret to let you know that we will not be taking your application further on this occasion.\n\n' +
+      'You are welcome to apply for future vacancies on our careers page: ' + new URL('careers.html', location.href).href + '\n\n' +
+      'We wish you every success in your job search.\n\n' +
+      'Kind regards,\nTacoa General Trading\n+263 78 878 7922\ninfo@tacoatrading.com';
+  }
+
+  // Asked when an application is set to "rejected": send an editable rejection
+  // email (which also marks it rejected), reject without one, or cancel.
+  function openRejectDialog(a) {
+    var subject = h('input', { type: 'text', required: true, maxlength: 200, value: 'Your application for ' + a.vacancy_title + ' at Tacoa General Trading' });
+    var message = h('textarea', { required: true, rows: 12, maxlength: 10000 });
+    message.value = rejectionText(a);
+    var error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    var sendBtn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Send email & reject');
+    var dlg = h('dialog', { class: 'void-dialog', style: 'width:min(620px,94vw)' });
+    dlg.addEventListener('close', function () { dlg.remove(); });
+
+    function done(text) { dlg.close(); toast(text, 'ok'); refreshLeadBadge(); return showTab('careers'); }
+    function fail(err) { error.textContent = (err && err.message) || 'Something went wrong.'; error.hidden = false; }
+    function busy(on) { Array.prototype.forEach.call(dlg.querySelectorAll('button'), function (b) { b.disabled = on; }); }
+    function rejectOnly() {
+      busy(true); error.hidden = true;
+      db.from('job_applications').update({ status: 'rejected' }).eq('id', a.id).then(must)
+        .then(function () { return done('Marked rejected. No email was sent.'); })
+        .catch(function (err) { fail(err); busy(false); });
+    }
+
+    var head = [h('h3', { style: 'color:var(--primary-dark)' }, 'Reject ' + a.full_name + '?'),
+      h('p', { class: 'muted', style: 'margin:0 0 8px' }, a.vacancy_title)];
+    var cancel = h('button', { type: 'button', class: 'btn btn-small', onclick: function () { dlg.close(); } }, 'Cancel');
+
+    if (!a.email) {
+      dlg.append(h('div', {}, head,
+        h('p', {}, 'This applicant gave no email address. You can send them the message on WhatsApp instead.'),
+        field('Message', message),
+        error,
+        h('div', { class: 'form-actions' },
+          h('button', { type: 'button', class: 'btn btn-primary', onclick: function () {
+            window.open('https://wa.me/' + waNumber(a.phone) + '?text=' + encodeURIComponent(message.value.trim()), '_blank', 'noopener');
+            rejectOnly();
+          } }, 'Open WhatsApp & reject'),
+          h('button', { type: 'button', class: 'btn btn-small', onclick: rejectOnly }, 'Reject without a message'),
+          cancel)));
+    } else {
+      dlg.append(h('form', { onsubmit: function (e) {
+        e.preventDefault();
+        busy(true); error.hidden = true; sendBtn.textContent = 'Sending\u2026';
+        invokeFn('reply-application', { applicationId: a.id, kind: 'rejection', subject: subject.value.trim(), message: message.value.trim() })
+          .then(function () { return done('Rejection email sent to ' + a.email); })
+          .catch(function (err) { fail(err); busy(false); sendBtn.textContent = 'Send email & reject'; });
+      } }, head,
+        field('To', h('input', { type: 'text', value: a.email, readonly: true })),
+        field('Subject', subject),
+        field('Message', message),
+        h('p', { class: 'hint' }, 'Sent from info@tacoatrading.com, with a copy to that mailbox. Edit the wording if you like.'),
+        error,
+        h('div', { class: 'form-actions' },
+          sendBtn,
+          h('button', { type: 'button', class: 'btn btn-small', onclick: rejectOnly }, 'Reject without email'),
+          cancel)));
+    }
+    document.body.append(dlg);
+    dlg.showModal();
+  }
+
   function renderCareers() {
     if (editingVacancy) return vacancyForm(editingVacancy === 'new' ? null : editingVacancy);
     var s = hist('careers');
-    var appsQuery = db.from('job_applications').select('*', { count: 'exact' });
+    var appsQuery = db.from('job_applications').select('*, application_messages(kind, created_at)', { count: 'exact' });
     if (careersFilter.vacancy) appsQuery = appsQuery.eq('vacancy_id', careersFilter.vacancy);
     if (careersFilter.status) appsQuery = appsQuery.eq('status', careersFilter.status);
 
@@ -3191,9 +3259,14 @@
 
     var appRows = apps.map(function (a) {
       var phone = String(a.phone || '').replace(/[^\d+]/g, '');
+      var rejectionSent = (a.application_messages || []).filter(function (m) { return m.kind === 'rejection'; }).pop();
       var status = h('select', { 'aria-label': 'Status', onchange: function (e) {
-        db.from('job_applications').update({ status: e.target.value }).eq('id', a.id).then(function (r) {
-          if (r.error) toast(r.error.message, 'error'); else { toast('Status updated', 'ok'); refreshLeadBadge(); }
+        var to = e.target.value;
+        // Rejecting asks whether to send the applicant a rejection email first.
+        if (to === 'rejected') { e.target.value = a.status; openRejectDialog(a); return; }
+        db.from('job_applications').update({ status: to }).eq('id', a.id).then(function (r) {
+          if (r.error) { e.target.value = a.status; toast(r.error.message, 'error'); return; }
+          a.status = to; toast('Status updated', 'ok'); refreshLeadBadge();
         });
       } }, APP_STATUSES.map(function (st) { return h('option', { value: st, selected: st === a.status }, st); }));
       return [
@@ -3213,7 +3286,8 @@
             ? h('a', { href: urls[f.path], target: '_blank', rel: 'noopener' }, label)
             : h('span', { class: 'muted' }, label + ' (unavailable)'));
         })),
-        status,
+        h('div', {}, status,
+          rejectionSent ? h('div', { class: 'muted', style: 'font-size:.8rem;margin-top:4px' }, 'Rejection email sent ' + fmtDate(rejectionSent.created_at)) : null),
         h('button', { type: 'button', class: 'btn btn-small btn-danger-outline', onclick: function () { deleteApplication(a); } }, 'Delete')
       ];
     });

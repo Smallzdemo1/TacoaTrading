@@ -375,7 +375,8 @@ window.TACOA_HELP = {
         'Press the number in the **Applications** column, or use the **Position** and **Status** filters.',
         'Open the CV and documents from the links. They work for one hour; reopen the tab for fresh links.',
         'Contact applicants by phone, **WhatsApp** or email from the Contact column.',
-        'Change the **Status**: new \u2192 shortlisted \u2192 interviewed \u2192 hired or rejected.'
+        'Change the **Status**: new \u2192 shortlisted \u2192 interviewed \u2192 hired or rejected.',
+        'Choosing **rejected** opens a polite rejection email you can edit. Press **Send email & reject**, or **Reject without email**. If the applicant gave no email, you can send the message on WhatsApp instead.'
       ] },
       { title: 'Close a vacancy', steps: [
         'Press **Close** to hide it from the website. **Publish** puts it back (set a new closing date first if it has passed).'

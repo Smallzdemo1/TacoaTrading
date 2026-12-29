@@ -71,6 +71,8 @@ Mistakes are fixed with **Void**, never by deleting. Purchases, sales receipts, 
 
 **Product types.** Each inventory product is Glass (stocked in sqm, sold as whole sheets or cut to size), Aluminium profile (stocked in metres, sold as full lengths of the product's length or cut to length; purchases are entered in lengths at a cost per length) or Accessory (whole pieces only). Colour/finish is stored per product, so each colour is its own product.
 
+**Whole-sheet prices.** Glass, and profiles with a full length, store `inventory.whole_price` (whole dollars) as the authoritative price per sheet/length; `selling_price` is derived from it per sqm/metre. Whole sales and quote lines store `whole_qty` and `whole_price`, and their total is exactly `whole_qty × whole_price` (the sqm/metres taken from stock come from the product size). Cut-to-size lines still use the per-sqm/metre cut price.
+
 **Fabrication (custom windows and doors).** The Fabrication tab manages jobs: Quote → Accepted → In production → Ready → Completed, or Cancelled with a reason. A job has priced lines for the customer (items with sizes and colour, installation, extras) and an internal list of materials plus a labour cost, which give the estimated profit. Materials leave stock only when production starts; extra material can be added later and leaves stock straight away. Deposits and part payments are recorded against the job (a payment on a quote also accepts it) and appear in the ledger as `job_payment`. Profit and loss counts fabrication as payments come in and as materials leave stock. Quotes, order confirmations and payment receipts are PDFs that can be downloaded or sent on WhatsApp. "Create job" on an enquiry pre-fills the customer.
 
 Open `admin.html` and sign in.

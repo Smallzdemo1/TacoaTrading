@@ -92,7 +92,7 @@ window.TACOA_HELP = {
       { title: 'Add a new product', steps: [
         'Choose the **Type**: Glass (sqm), Aluminium profile (metres) or Accessory (pieces).',
         'Enter the **Product name**, **Category** and, if it matters, the **Colour / finish**.',
-        'Enter the cost and the prices. Glass has a whole-sheet price and a cut-to-size price per sqm. Profiles have a full-length and a cut-to-length price per metre. Accessories have a price each.',
+        'Enter the cost and the prices. Glass has a **Whole-sheet price** in whole dollars (e.g. 47) and a cut-to-size price per sqm. Profiles with a full length have a **Full-length price** in whole dollars and a cut-to-length price per metre. Profiles without a length have a price per metre. Accessories have a price each. The form shows what the sheet or length price works out to per sqm or metre.',
         'Glass: enter the **Sheet width** and **Sheet height** in mm. Profiles: enter the **Full length** in mm (e.g. 6000). Leave it blank for items sold only by the metre, such as rubbers and seals.',
         '**Reorder level**: when stock falls to this amount it appears under Low stock.',
         '**Opening stock**: how much is already on the shelf. Enter 0 if none.',
@@ -124,7 +124,7 @@ window.TACOA_HELP = {
         'Under **Items**, tap the product tile. Type in **Search products** (e.g. grey 4) or tap **Glass**, **Aluminium profiles** or **Accessories** to find it quickly. Pressing Enter in the search picks the first match.',
         'Choose how it is **Sold as**: whole sheets or cut to size (glass), full lengths or cut to length (profiles). Accessories are sold in pieces.',
         'Enter the number of sheets, lengths or pieces, or the cut size in mm and the number of pieces.',
-        'The price fills in from Inventory. Change it only if you agreed a different price. The line underneath shows the quantity and amount.',
+        'The price fills in from Inventory. Whole sheets and full lengths use the **Price per sheet** or **Price per length** (always whole dollars), so 3 sheets at $47 is exactly $141. Change it only if you agreed a different price. The line underneath shows the quantity and amount.',
         'Press **Add item**. Repeat for every item. Press **Remove** to take an item off.',
         'If you are delivering, enter the **Delivery fee**. It shows as its own line on the receipt and is added to the total.',
         'Check the **Total**, then press **Complete sale & create receipt**.'

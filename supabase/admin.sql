@@ -288,13 +288,41 @@ drop function if exists public.record_sale(uuid, numeric, numeric, text, uuid);
 drop function if exists public.record_purchase(uuid, integer, numeric, text);
 drop function if exists public.record_adjustment(uuid, text, integer, text);
 
+-- Whole sheets (glass) and full lengths (profiles) have a fixed price per sheet / length.
+-- It is the price of record: a line of 3 sheets at $47 is exactly $141.00. selling_price
+-- (per sqm / per m) is kept in step for reference and reports. Stock stays in sqm / m.
+alter table public.inventory add column if not exists whole_price numeric(12,2);
+alter table public.inventory drop constraint if exists inventory_whole_price_check;
+alter table public.inventory add constraint inventory_whole_price_check check (whole_price is null or whole_price >= 0);
+alter table public.sales add column if not exists whole_qty integer;
+alter table public.sales add column if not exists whole_price numeric(12,2);
+
+-- sqm in one sheet (glass) or metres in one full length (profile); null if not sold whole.
+create or replace function public.whole_size(p_inv public.inventory)
+returns numeric
+language sql
+immutable
+as $$
+  select case when p_inv.kind = 'glass' then p_inv.sheet_width_mm::numeric * p_inv.sheet_height_mm / 1e6
+              when p_inv.kind = 'profile' and p_inv.length_mm > 0 then p_inv.length_mm::numeric / 1000 end;
+$$;
+
+-- First time only: price each sheet / length from today's per-sqm price, rounded UP to a whole dollar.
+update public.inventory i
+   set whole_price = ceil(i.selling_price * public.whole_size(i)),
+       selling_price = round(ceil(i.selling_price * public.whole_size(i)) / public.whole_size(i), 2)
+ where i.whole_price is null and i.selling_price > 0 and public.whole_size(i) > 0;
+
+drop function if exists public.record_sale(uuid, numeric, numeric, text, uuid, text);
 create or replace function public.record_sale(
   p_product_id uuid,
   p_qty numeric,
   p_unit_price numeric,
   p_customer text default null,
   p_receipt_id uuid default null,
-  p_detail text default null
+  p_detail text default null,
+  p_whole_qty integer default null,
+  p_whole_price numeric default null
 )
 returns public.sales
 language plpgsql
@@ -304,14 +332,36 @@ as $$
 declare
   v_inv public.inventory%rowtype;
   v_sale public.sales%rowtype;
+  v_size numeric;
+  v_total numeric(12,2);
+  v_label text;
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
-  p_qty := round(p_qty, 2);
-  if p_qty is null or p_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
-  if p_unit_price is null or p_unit_price < 0 then raise exception 'Price cannot be negative'; end if;
 
   select * into v_inv from public.inventory where id = p_product_id for update;
   if not found then raise exception 'Product not found'; end if;
+
+  if p_whole_qty is not null then
+    -- whole sheets / lengths: the line is exactly count x price; the quantity comes from the product size
+    v_size := public.whole_size(v_inv);
+    if v_size is null then raise exception '% is not sold in whole sheets or lengths', v_inv.product_name; end if;
+    if p_whole_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
+    if p_whole_price is null or p_whole_price < 0 then raise exception 'Price cannot be negative'; end if;
+    p_whole_price := round(p_whole_price, 2);
+    p_qty := round(p_whole_qty * v_size, 2);
+    v_total := round(p_whole_qty * p_whole_price, 2);
+    p_unit_price := round(v_total / p_qty, 2);
+    v_label := format('%s x %s @ %s per %s', p_whole_qty, public.product_label(v_inv.product_name, v_inv.colour), p_whole_price,
+                      case when v_inv.kind = 'glass' then 'sheet' else 'length' end);
+  else
+    p_qty := round(p_qty, 2);
+    p_unit_price := round(p_unit_price, 2);
+    if p_qty is null or p_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
+    if p_unit_price is null or p_unit_price < 0 then raise exception 'Price cannot be negative'; end if;
+    v_total := round(p_qty * p_unit_price, 2);
+    v_label := format('%s x %s @ %s', p_qty, public.product_label(v_inv.product_name, v_inv.colour), p_unit_price);
+  end if;
+
   if v_inv.kind = 'accessory' and p_qty <> trunc(p_qty) then raise exception 'Accessories are sold in whole pieces'; end if;
   if v_inv.stock_on_hand < p_qty then
     raise exception 'Insufficient stock: % on hand, % requested', v_inv.stock_on_hand, p_qty;
@@ -321,16 +371,27 @@ begin
      set stock_on_hand = stock_on_hand - p_qty, updated_at = now()
    where id = p_product_id;
 
-  insert into public.sales (product_id, qty_sold, unit_price, unit_cost, total_amount, customer_name, receipt_id, detail)
-  values (p_product_id, p_qty, p_unit_price, v_inv.unit_cost, round(p_qty * p_unit_price, 2), nullif(trim(p_customer), ''), p_receipt_id,
-          nullif(left(trim(p_detail), 200), ''))
+  insert into public.sales (product_id, qty_sold, unit_price, unit_cost, total_amount, customer_name, receipt_id, detail, whole_qty, whole_price)
+  values (p_product_id, p_qty, p_unit_price, v_inv.unit_cost, v_total, nullif(trim(p_customer), ''), p_receipt_id,
+          nullif(left(trim(p_detail), 200), ''), p_whole_qty, case when p_whole_qty is not null then p_whole_price end)
   returning * into v_sale;
 
   insert into public.accounting_entries (entry_type, amount, description)
-  values ('sale', v_sale.total_amount, format('Sale: %s x %s @ %s', p_qty, public.product_label(v_inv.product_name, v_inv.colour), p_unit_price));
+  values ('sale', v_sale.total_amount, 'Sale: ' || v_label);
 
   return v_sale;
 end;
+$$;
+
+-- Line total of a sale / quote item: whole units x whole price, otherwise qty x price.
+create or replace function public.item_total(p_item jsonb)
+returns numeric
+language sql
+immutable
+as $$
+  select case when nullif(p_item ->> 'whole_qty', '') is not null
+              then round((p_item ->> 'whole_qty')::integer * round((p_item ->> 'whole_price')::numeric, 2), 2)
+              else round(round((p_item ->> 'qty')::numeric, 2) * round((p_item ->> 'unit_price')::numeric, 2), 2) end;
 $$;
 
 -- A whole receipt in one transaction: every line is recorded (stock out, ledger entry)
@@ -366,7 +427,7 @@ begin
   if jsonb_array_length(p_items) > 50 then raise exception 'Too many items on one receipt'; end if;
   if v_fee < 0 then raise exception 'The delivery fee cannot be negative'; end if;
 
-  select coalesce(sum(round(round((i ->> 'qty')::numeric, 2) * (i ->> 'unit_price')::numeric, 2)), 0)
+  select coalesce(sum(public.item_total(i)), 0)
     into v_total
     from jsonb_array_elements(p_items) as i;
 
@@ -382,7 +443,9 @@ begin
       (v_item ->> 'unit_price')::numeric,
       p_customer,
       v_receipt.id,
-      v_item ->> 'detail');
+      v_item ->> 'detail',
+      nullif(v_item ->> 'whole_qty', '')::integer,
+      nullif(v_item ->> 'whole_price', '')::numeric);
   end loop;
 
   if v_fee > 0 then
@@ -1136,7 +1199,7 @@ $$;
 -- ---------------------------------------------------------------------------
 -- Only signed-in users may call the functions (and each also checks is_admin()).
 -- ---------------------------------------------------------------------------
-revoke all on function public.record_sale(uuid, numeric, numeric, text, uuid, text) from public, anon;
+revoke all on function public.record_sale(uuid, numeric, numeric, text, uuid, text, integer, numeric) from public, anon;
 revoke all on function public.record_sale_receipt(jsonb, text, text, text, numeric) from public, anon;
 revoke all on function public.record_purchase(uuid, numeric, numeric, text, date) from public, anon;
 revoke all on function public.record_adjustment(uuid, text, numeric, text) from public, anon;
@@ -1153,7 +1216,7 @@ revoke all on function public.void_job_payment(uuid, text) from public, anon;
 -- internal helper: only the job functions (running as owner) may call it
 revoke all on function public.issue_job_material(uuid) from public, anon, authenticated;
 
-grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid, text) to authenticated;
+grant execute on function public.record_sale(uuid, numeric, numeric, text, uuid, text, integer, numeric) to authenticated;
 grant execute on function public.record_sale_receipt(jsonb, text, text, text, numeric) to authenticated;
 grant execute on function public.record_purchase(uuid, numeric, numeric, text, date) to authenticated;
 grant execute on function public.record_adjustment(uuid, text, numeric, text) to authenticated;
@@ -1217,6 +1280,8 @@ create table if not exists public.quote_items (
   total_amount numeric(12,2) not null
 );
 alter table public.quote_items add column if not exists detail text;
+alter table public.quote_items add column if not exists whole_qty integer;
+alter table public.quote_items add column if not exists whole_price numeric(12,2);
 alter table public.quotes add column if not exists delivery_fee numeric(12,2) not null default 0;
 alter table public.quotes drop constraint if exists quotes_delivery_fee_check;
 alter table public.quotes add constraint quotes_delivery_fee_check check (delivery_fee >= 0);
@@ -1266,6 +1331,10 @@ declare
   v_price numeric;
   v_total numeric(12,2) := 0;
   v_fee numeric(12,2) := round(coalesce(p_delivery_fee, 0), 2);
+  v_whole integer;
+  v_size numeric;
+  v_wprice numeric(12,2);
+  v_line numeric(12,2);
 begin
   if not public.is_admin() then raise exception 'Not authorised'; end if;
   if p_items is null or jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then
@@ -1277,11 +1346,16 @@ begin
   end if;
   if v_fee < 0 then raise exception 'The delivery fee cannot be negative'; end if;
 
-  select coalesce(sum(round(round((i ->> 'qty')::numeric, 2) * round((i ->> 'unit_price')::numeric, 2), 2)), 0)
+  select coalesce(sum(public.item_total(i)), 0)
     into v_total
     from jsonb_array_elements(p_items) as i;
 
   for v_item in select * from jsonb_array_elements(p_items) loop
+    if nullif(v_item ->> 'whole_qty', '') is not null then
+      if (v_item ->> 'whole_qty')::integer <= 0 then raise exception 'Quantity must be greater than zero'; end if;
+      if (v_item ->> 'whole_price')::numeric is null or (v_item ->> 'whole_price')::numeric < 0 then raise exception 'Price cannot be negative'; end if;
+      continue;
+    end if;
     v_qty := round((v_item ->> 'qty')::numeric, 2);
     v_price := round((v_item ->> 'unit_price')::numeric, 2);
     if v_qty is null or v_qty <= 0 then raise exception 'Quantity must be greater than zero'; end if;
@@ -1294,15 +1368,27 @@ begin
   returning * into v_quote;
 
   for v_item in select * from jsonb_array_elements(p_items) loop
-    v_qty := round((v_item ->> 'qty')::numeric, 2);
-    v_price := round((v_item ->> 'unit_price')::numeric, 2);
     select * into v_inv from public.inventory where id = (v_item ->> 'product_id')::uuid;
     if not found then raise exception 'Product not found'; end if;
+    v_whole := nullif(v_item ->> 'whole_qty', '')::integer;
+    if v_whole is not null then
+      v_size := public.whole_size(v_inv);
+      if v_size is null then raise exception '% is not sold in whole sheets or lengths', v_inv.product_name; end if;
+      v_qty := round(v_whole * v_size, 2);
+      v_wprice := round((v_item ->> 'whole_price')::numeric, 2);
+      v_line := round(v_whole * v_wprice, 2);
+      v_price := round(v_line / v_qty, 2);
+    else
+      v_qty := round((v_item ->> 'qty')::numeric, 2);
+      v_price := round((v_item ->> 'unit_price')::numeric, 2);
+      v_wprice := null;
+      v_line := round(v_qty * v_price, 2);
+    end if;
     if v_inv.kind = 'accessory' and v_qty <> trunc(v_qty) then raise exception 'Accessories are sold in whole pieces'; end if;
 
-    insert into public.quote_items (quote_id, product_id, description, qty, unit_price, total_amount, detail)
-    values (v_quote.id, v_inv.id, public.product_label(v_inv.product_name, v_inv.colour), v_qty, v_price, round(v_qty * v_price, 2),
-            nullif(left(trim(v_item ->> 'detail'), 200), ''));
+    insert into public.quote_items (quote_id, product_id, description, qty, unit_price, total_amount, detail, whole_qty, whole_price)
+    values (v_quote.id, v_inv.id, public.product_label(v_inv.product_name, v_inv.colour), v_qty, v_price, v_line,
+            nullif(left(trim(v_item ->> 'detail'), 200), ''), v_whole, v_wprice);
   end loop;
 
   if p_lead_id is not null then
@@ -1330,7 +1416,8 @@ begin
   if not found then raise exception 'Quote not found'; end if;
   if v_q.status <> 'open' then raise exception 'This quote is already %', v_q.status; end if;
 
-  select jsonb_agg(jsonb_build_object('product_id', product_id, 'qty', qty, 'unit_price', unit_price, 'detail', detail))
+  select jsonb_agg(jsonb_build_object('product_id', product_id, 'qty', qty, 'unit_price', unit_price, 'detail', detail,
+                                      'whole_qty', whole_qty, 'whole_price', whole_price))
     into v_items from public.quote_items where quote_id = p_quote_id;
 
   v_receipt := public.record_sale_receipt(v_items, v_q.customer_name, v_q.customer_phone, v_q.customer_email, v_q.delivery_fee);
@@ -2135,15 +2222,16 @@ grant execute on function public.set_purchase_date(uuid, date, text) to authenti
 -- The only inventory data visitors can read: name, type, sheet/length size and
 -- selling prices of active products that have a price. Never stock or cost.
 -- ---------------------------------------------------------------------------
+drop function if exists public.public_prices();
 create or replace function public.public_prices()
 returns table (id uuid, product_name text, kind text, selling_price numeric, cut_price numeric,
-               sheet_width_mm integer, sheet_height_mm integer, length_mm integer)
+               sheet_width_mm integer, sheet_height_mm integer, length_mm integer, whole_price numeric)
 language sql
 stable
 security definer
 set search_path = public
 as $$
-  select i.id, i.product_name, i.kind, i.selling_price, i.cut_price, i.sheet_width_mm, i.sheet_height_mm, i.length_mm
+  select i.id, i.product_name, i.kind, i.selling_price, i.cut_price, i.sheet_width_mm, i.sheet_height_mm, i.length_mm, i.whole_price
     from public.inventory i
    where i.archived_at is null and i.selling_price > 0
    order by i.product_name;

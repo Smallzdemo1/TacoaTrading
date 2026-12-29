@@ -24,7 +24,9 @@
       card.getAttribute('data-products').split(/\s+/).forEach(function (id) {
         var p = byId[id];
         if (!p || p.kind !== 'glass') return;
-        var perSheet = Number(p.selling_price) * Number(p.sheet_width_mm) * Number(p.sheet_height_mm) / 1e6;
+        // the fixed whole-sheet price when set, otherwise per sqm x sheet area
+        var perSheet = Number(p.whole_price) > 0 ? Number(p.whole_price)
+          : Number(p.selling_price) * Number(p.sheet_width_mm) * Number(p.sheet_height_mm) / 1e6;
         if (perSheet > 0 && (sheet === null || perSheet < sheet)) sheet = perSheet;
         if (Number(p.cut_price) > 0 && (cut === null || Number(p.cut_price) < cut)) cut = Number(p.cut_price);
       });

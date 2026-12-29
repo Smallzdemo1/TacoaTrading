@@ -33,6 +33,13 @@ const itemName = (inv: { product_name: string; colour?: string | null } | null) 
 const priceUnit = (n: number, kind?: string | null) =>
   money(n) + (kind === 'accessory' ? ' each' : kind === 'profile' ? ' / m' : ' / sqm');
 
+const wholeWord = (kind?: string | null, n = 1) => (kind === 'profile' ? 'length' : 'sheet') + (n === 1 ? '' : 's');
+type WholeLine = { whole_qty?: number | null; whole_price?: number | null };
+const lineQty = (l: WholeLine, qty: number, kind?: string | null) =>
+  l.whole_qty ? `${l.whole_qty} ${wholeWord(kind, l.whole_qty)}` : qtyUnit(qty, kind);
+const linePrice = (l: WholeLine, price: number, kind?: string | null) =>
+  l.whole_qty && l.whole_price != null ? `${money(Number(l.whole_price))} / ${wholeWord(kind)}` : priceUnit(price, kind);
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
   if (req.method !== 'POST') return json(405, { ok: false, error: 'Method not allowed.' });
@@ -85,7 +92,7 @@ Deno.serve(async (req) => {
     // The receipt content always comes from the database, never from the request.
     const { data: receipt, error: receiptError } = await admin
       .from('receipts')
-      .select('id, receipt_no, customer_name, total_amount, delivery_fee, created_at, voided_at, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind, colour))')
+      .select('id, receipt_no, customer_name, total_amount, delivery_fee, created_at, voided_at, sales(qty_sold, whole_qty, whole_price, unit_price, total_amount, detail, inventory(product_name, kind, colour))')
       .eq('id', receiptId)
       .single();
     if (receiptError || !receipt) return json(404, { ok: false, error: 'Receipt not found.' });
@@ -96,14 +103,14 @@ Deno.serve(async (req) => {
       dateStyle: 'medium', timeStyle: 'short', timeZone: 'Africa/Harare'
     });
     const lines = (receipt.sales ?? []) as Array<{
-      qty_sold: number; unit_price: number; total_amount: number; detail: string | null; inventory: { product_name: string; kind: string | null; colour: string | null } | null;
+      qty_sold: number; whole_qty: number | null; whole_price: number | null; unit_price: number; total_amount: number; detail: string | null; inventory: { product_name: string; kind: string | null; colour: string | null } | null;
     }>;
 
     const rowsHtml = lines.map((l) => `
       <tr>
         <td style="padding:8px;border-bottom:1px solid #e3ece7">${esc(itemName(l.inventory))}${l.detail ? `<br /><span style="color:#555;font-size:12px">${esc(l.detail)}</span>` : ''}</td>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyUnit(l.qty_sold, l.inventory?.kind)}</td>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${priceUnit(l.unit_price, l.inventory?.kind)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${lineQty(l, l.qty_sold, l.inventory?.kind)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${linePrice(l, l.unit_price, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.total_amount)}</td>
       </tr>`).join('') + (Number(receipt.delivery_fee) > 0 ? `
       <tr>
@@ -139,7 +146,7 @@ Deno.serve(async (req) => {
       'Tacoa General Trading',
       `Receipt ${receiptNo} - ${dateText}`,
       '',
-      ...lines.map((l) => `${itemName(l.inventory)}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty_sold, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
+      ...lines.map((l) => `${itemName(l.inventory)}${l.detail ? ' (' + l.detail + ')' : ''}: ${lineQty(l, l.qty_sold, l.inventory?.kind)} x ${linePrice(l, l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
       ...(Number(receipt.delivery_fee) > 0 ? [`Delivery: ${money(receipt.delivery_fee)}`] : []),
       '',
       `Total: ${money(receipt.total_amount)}`

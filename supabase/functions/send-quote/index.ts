@@ -27,6 +27,13 @@ const qtyUnit = (n: number, kind?: string | null) =>
 const priceUnit = (n: number, kind?: string | null) =>
   money(n) + (kind === 'accessory' ? ' each' : kind === 'profile' ? ' / m' : ' / sqm');
 
+const wholeWord = (kind?: string | null, n = 1) => (kind === 'profile' ? 'length' : 'sheet') + (n === 1 ? '' : 's');
+type WholeLine = { whole_qty?: number | null; whole_price?: number | null };
+const lineQty = (l: WholeLine, qty: number, kind?: string | null) =>
+  l.whole_qty ? `${l.whole_qty} ${wholeWord(kind, l.whole_qty)}` : qtyUnit(qty, kind);
+const linePrice = (l: WholeLine, price: number, kind?: string | null) =>
+  l.whole_qty && l.whole_price != null ? `${money(Number(l.whole_price))} / ${wholeWord(kind)}` : priceUnit(price, kind);
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
   if (req.method !== 'POST') return json(405, { ok: false, error: 'Method not allowed.' });
@@ -79,7 +86,7 @@ Deno.serve(async (req) => {
     // The quote content always comes from the database, never from the request.
     const { data: quote, error: quoteError } = await admin
       .from('quotes')
-      .select('id, quote_no, customer_name, notes, valid_until, total_amount, delivery_fee, status, created_at, quote_items(description, detail, qty, unit_price, total_amount, inventory(kind))')
+      .select('id, quote_no, customer_name, notes, valid_until, total_amount, delivery_fee, status, created_at, quote_items(description, detail, qty, whole_qty, whole_price, unit_price, total_amount, inventory(kind))')
       .eq('id', quoteId)
       .single();
     if (quoteError || !quote) return json(404, { ok: false, error: 'Quote not found.' });
@@ -87,13 +94,13 @@ Deno.serve(async (req) => {
 
     const quoteNo = 'QUO-' + String(quote.quote_no).padStart(6, '0');
     const validText = new Date(quote.valid_until + 'T00:00:00').toLocaleDateString('en-GB', { dateStyle: 'long' });
-    const lines = (quote.quote_items ?? []) as Array<{ description: string; detail: string | null; qty: number; unit_price: number; total_amount: number; inventory: { kind: string | null } | null }>;
+    const lines = (quote.quote_items ?? []) as Array<{ description: string; detail: string | null; qty: number; whole_qty: number | null; whole_price: number | null; unit_price: number; total_amount: number; inventory: { kind: string | null } | null }>;
 
     const rowsHtml = lines.map((l) => `
       <tr>
         <td style="padding:8px;border-bottom:1px solid #e3ece7">${esc(l.description)}${l.detail ? `<br /><span style="color:#555;font-size:12px">${esc(l.detail)}</span>` : ''}</td>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${qtyUnit(l.qty, l.inventory?.kind)}</td>
-        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${priceUnit(l.unit_price, l.inventory?.kind)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${lineQty(l, l.qty, l.inventory?.kind)}</td>
+        <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${linePrice(l, l.unit_price, l.inventory?.kind)}</td>
         <td style="padding:8px;border-bottom:1px solid #e3ece7;text-align:right">${money(l.total_amount)}</td>
       </tr>`).join('') + (Number(quote.delivery_fee) > 0 ? `
       <tr>
@@ -130,7 +137,7 @@ Deno.serve(async (req) => {
       'Tacoa General Trading',
       `Quote ${quoteNo} - valid until ${validText}`,
       '',
-      ...lines.map((l) => `${l.description}${l.detail ? ' (' + l.detail + ')' : ''}: ${qtyUnit(l.qty, l.inventory?.kind)} x ${priceUnit(l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
+      ...lines.map((l) => `${l.description}${l.detail ? ' (' + l.detail + ')' : ''}: ${lineQty(l, l.qty, l.inventory?.kind)} x ${linePrice(l, l.unit_price, l.inventory?.kind)} = ${money(l.total_amount)}`),
       ...(Number(quote.delivery_fee) > 0 ? [`Delivery: ${money(quote.delivery_fee)}`] : []),
       '',
       `Total: ${money(quote.total_amount)}`,

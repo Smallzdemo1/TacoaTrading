@@ -41,6 +41,30 @@
     return c && String(p.product_name).toLowerCase().indexOf(c.toLowerCase()) === -1 ? p.product_name + ' (' + c + ')' : p.product_name;
   }
 
+  // Whole sheets (glass) and full lengths (profiles) have a fixed price per sheet / length (inventory.whole_price).
+  // wholeSize: sqm per sheet or metres per length; 0 when the product isn't sold whole.
+  function wholeSize(p) {
+    if (!p) return 0;
+    var k = p.kind || 'glass';
+    if (k === 'glass') return Number(p.sheet_width_mm) * Number(p.sheet_height_mm) / 1e6;
+    if (k === 'profile' && Number(p.length_mm) > 0) return Number(p.length_mm) / 1000;
+    return 0;
+  }
+  function wholePriceOf(p) {
+    if (Number(p.whole_price) > 0) return Number(p.whole_price);
+    var s = wholeSize(p);
+    return s && Number(p.selling_price) > 0 ? Math.ceil(Number(p.selling_price) * s - 1e-9) : 0;
+  }
+  function wholeWord(kind, n) { return (kind === 'profile' ? 'length' : 'sheet') + (n === 1 ? '' : 's'); }
+  // A sale / quote line's amount, quantity text and price text, whether sold whole or by measure.
+  function lineAmount(l) {
+    return l.whole_qty ? Math.round(l.whole_qty * l.whole_price * 100) / 100 : Math.round(l.qty * l.price * 100) / 100;
+  }
+  function lineQtyText(qty, kind, wholeQty) { return wholeQty ? wholeQty + ' ' + wholeWord(kind, wholeQty) : qtyUnit(qty, kind); }
+  function linePriceText(price, kind, wholeQty, wholePrice) {
+    return wholeQty ? money(wholePrice) + ' / ' + wholeWord(kind, 1) : priceUnit(price, kind);
+  }
+
   // Builds DOM nodes with text only (never innerHTML), so stored data cannot inject markup.
   function h(tag, props) {
     var node = document.createElement(tag);
@@ -160,7 +184,9 @@
           } },
           h('span', { class: 'tile-name' }, productName(p)),
           h('span', { class: 'tile-meta' }, out ? 'Out of stock' : qtyUnit(Math.max(left, 0), k)),
-          withPrice && Number(p.selling_price) > 0 ? h('span', { class: 'tile-meta' }, priceUnit(p.selling_price, k)) : null);
+          withPrice && wholeSize(p) && wholePriceOf(p) > 0
+            ? h('span', { class: 'tile-meta' }, money(wholePriceOf(p)) + ' / ' + wholeWord(k, 1))
+            : withPrice && Number(p.selling_price) > 0 ? h('span', { class: 'tile-meta' }, priceUnit(p.selling_price, k)) : null);
       }) : [h('p', { class: 'empty' }, 'No products match.')]);
     }
 
@@ -208,6 +234,8 @@
     function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
     function setLabel(f, text) { f.firstChild.textContent = text; }
     function kind() { var p = productById(product.value); return p ? (p.kind || 'glass') : 'glass'; }
+    // Whole sheets / full lengths are priced per sheet or length, not per sqm or metre.
+    function isWhole() { return withPrice && (mode.value === 'sheet' || mode.value === 'full'); }
 
     function setModes() {
       var k = kind();
@@ -232,7 +260,8 @@
       fHeight.style.display = cut && k === 'glass' ? '' : 'none';
       fPieces.style.display = cut ? '' : 'none';
       fPrice.style.display = withPrice ? '' : 'none';
-      setLabel(fPrice, k === 'accessory' ? 'Price each ($)' : 'Price per ' + unitOf(k) + ' ($)');
+      setLabel(fPrice, isWhole() ? 'Price per ' + wholeWord(k, 1) + ' ($)'
+        : k === 'accessory' ? 'Price each ($)' : 'Price per ' + unitOf(k) + ' ($)');
     }
 
     // Works out the quantity in stock units and the wording for the current inputs; { error } when they are not usable.
@@ -280,15 +309,18 @@
         }
       }
       if (!(qty > 0)) return { error: 'That quantity is too small.' };
-      return { p: p, kind: k, qty: qty, detail: detail };
+      return { p: p, kind: k, qty: qty, detail: detail, n: n, whole: isWhole() };
     }
 
     function defaultPrice() {
       var p = productById(product.value);
       var v = 0;
       if (p) {
-        v = Number(mode.value === 'cut' ? p.cut_price : p.selling_price);
-        if (!(v > 0) && mode.value === 'cut') v = Number(p.selling_price);
+        if (isWhole()) v = wholePriceOf(p);
+        else {
+          v = Number(mode.value === 'cut' ? p.cut_price : p.selling_price);
+          if (!(v > 0) && mode.value === 'cut') v = Number(p.selling_price);
+        }
       }
       price.value = v > 0 ? v : '';
     }
@@ -300,7 +332,7 @@
       if (c.error) { info.textContent = ''; return; }
       info.textContent = '= ' + qtyUnit(c.qty, c.kind) +
         (withPrice
-          ? (pr >= 0 ? ' \u00b7 ' + money(round2(c.qty * pr)) : '')
+          ? (pr >= 0 ? ' \u00b7 ' + money(round2((c.whole ? c.n : c.qty) * pr)) : '')
           : ' \u00b7 cost about ' + money(round2(c.qty * Number(c.p.unit_cost))));
     }
 
@@ -308,14 +340,18 @@
       var c = calc();
       if (c.error) { toast(c.error, 'error'); return; }
       var pr = parseFloat(price.value);
-      if (withPrice && !(pr >= 0)) { toast(c.kind === 'accessory' ? 'Enter the price each.' : 'Enter the price per ' + unitOf(c.kind) + '.', 'error'); return; }
+      if (withPrice && !(pr >= 0)) {
+        toast(c.whole ? 'Enter the price per ' + wholeWord(c.kind, 1) + '.' : c.kind === 'accessory' ? 'Enter the price each.' : 'Enter the price per ' + unitOf(c.kind) + '.', 'error');
+        return;
+      }
       var left = stockLeft ? stockLeft(c.p) : null;
       if (left !== null && c.qty > left + 1e-9) {
         toast('Only ' + qtyUnit(Math.max(left, 0), c.kind) + ' of ' + productName(c.p) + ' left to sell.', 'error');
         return;
       }
-      onAdd({ product_id: c.p.id, name: productName(c.p), qty: c.qty, price: withPrice ? pr : null, detail: c.detail,
-        kind: c.kind, unit_cost: Number(c.p.unit_cost) });
+      onAdd({ product_id: c.p.id, name: productName(c.p), qty: c.qty, price: withPrice ? (c.whole ? round2(c.n * pr / c.qty) : pr) : null,
+        detail: c.detail, kind: c.kind, unit_cost: Number(c.p.unit_cost),
+        whole_qty: c.whole ? c.n : null, whole_price: c.whole ? round2(pr) : null });
       product.value = ''; count.value = '1'; width.value = ''; height.value = ''; pieces.value = '1'; price.value = '';
       setModes();
       refresh();
@@ -659,6 +695,7 @@
       var colourList = h('datalist', { id: 'colours' }, Object.keys(colours).map(function (c) { return h('option', { value: c }); }));
       var cost = numberInput({ min: '0', step: '0.01', value: e ? e.unit_cost : '' });
       var price = numberInput({ min: '0', step: '0.01', value: e ? e.selling_price : '' });
+      var whole = numberInput({ min: '0', step: '1', placeholder: 'e.g. 47', value: e && wholePriceOf(e) > 0 ? wholePriceOf(e) : '' });
       var cutPrice = numberInput({ min: '0', step: '0.01', value: e ? e.cut_price : '0' });
       var sheetW = numberInput({ min: '1', step: '1', value: e ? e.sheet_width_mm : '1830' });
       var sheetH = numberInput({ min: '1', step: '1', value: e ? e.sheet_height_mm : '2440' });
@@ -668,7 +705,7 @@
       var perLength = h('p', { class: 'hint' }, '');
 
       var fColour = field('Colour / finish (optional)', colour);
-      var fCost = field('', cost), fPrice = field('', price), fCut = field('', cutPrice);
+      var fCost = field('', cost), fPrice = field('', price), fWhole = field('', whole), fCut = field('', cutPrice);
       var fSheetW = field('Sheet width (mm)', sheetW), fSheetH = field('Sheet height (mm)', sheetH);
       var fLength = field('Full length (mm)', lengthMm);
       var fReorder = field('', reorder), fOpening = opening ? field('', opening) : null;
@@ -676,39 +713,57 @@
       function show(f, on) { f.style.display = on ? '' : 'none'; f.querySelector('input,select').required = on && f !== fColour; }
       function setLabel(f, text) { f.firstChild.textContent = text; }
 
+      // Glass and profiles with a full length are priced per sheet / length; the rest per sqm, metre or piece.
+      function sizeNow() {
+        var k = kindSel.value;
+        if (k === 'glass') return (parseInt(sheetW.value, 10) || 0) * (parseInt(sheetH.value, 10) || 0) / 1e6;
+        if (k === 'profile') return (parseInt(lengthMm.value, 10) || 0) / 1000;
+        return 0;
+      }
+
       function layout() {
         var k = kindSel.value, u = unitOf(k);
         var each = k === 'accessory';
+        var size = sizeNow(), byWhole = size > 0;
         setLabel(fCost, each ? 'Cost each ($)' : 'Cost per ' + u + ' ($)');
-        setLabel(fPrice, each ? 'Price each ($)' : k === 'profile' ? 'Full-length price per m ($)' : 'Whole-sheet price per sqm ($)');
+        setLabel(fPrice, each ? 'Price each ($)' : 'Price per m ($)');
+        setLabel(fWhole, k === 'profile' ? 'Full-length price ($, whole dollars)' : 'Whole-sheet price ($, whole dollars)');
         setLabel(fCut, k === 'profile' ? 'Cut-to-length price per m ($)' : 'Cut-to-size price per sqm ($)');
         setLabel(fReorder, 'Reorder level (' + u + ')');
         if (fOpening) setLabel(fOpening, 'Opening stock (' + u + ')');
         [reorder, opening].forEach(function (i) { if (i) i.step = each ? '1' : '0.01'; });
+        show(fWhole, byWhole);
+        show(fPrice, !byWhole);
         show(fCut, !each);
         show(fSheetW, k === 'glass');
         show(fSheetH, k === 'glass');
         show(fLength, k === 'profile');
         lengthMm.required = false; // blank = sold by the metre only (rubbers, seals)
         var len = parseInt(lengthMm.value, 10);
+        var wp = parseFloat(whole.value);
+        var per = byWhole && wp >= 0 ? ' Works out at ' + money(wp / size) + ' per ' + u + '.' : '';
         perLength.textContent = k === 'profile' && len > 0
-          ? 'Per full length of ' + len + ' mm: cost ' + money((parseFloat(cost.value) || 0) * len / 1000) +
-            ', price ' + money((parseFloat(price.value) || 0) * len / 1000) + '. Stock is counted in metres.'
+          ? 'Per full length of ' + len + ' mm: cost ' + money((parseFloat(cost.value) || 0) * len / 1000) + '.' + per + ' Stock is counted in metres.'
           : k === 'profile' ? 'No full length set: sold by the metre only (e.g. rubbers and seals). Stock is counted in metres.'
-          : k === 'accessory' ? 'Accessories are counted and sold in whole pieces.' : '';
+          : k === 'accessory' ? 'Accessories are counted and sold in whole pieces.'
+          : 'One sheet is ' + qtyFmt(size) + ' sqm.' + per;
       }
       kindSel.addEventListener('change', layout);
-      [cost, price, lengthMm].forEach(function (i) { i.addEventListener('input', layout); });
+      [cost, price, whole, lengthMm, sheetW, sheetH].forEach(function (i) { i.addEventListener('input', layout); });
 
       var form = h('form', { onsubmit: submitHandler(function () {
         var k = kindSel.value;
+        var size = sizeNow();
+        var wp = size > 0 ? parseFloat(whole.value) : null;
+        if (size > 0 && !(wp >= 0 && wp === Math.floor(wp))) throw new Error('Enter the ' + (k === 'profile' ? 'full-length' : 'whole-sheet') + ' price in whole dollars (e.g. 47).');
         var row = {
           kind: k,
           product_name: name.value.trim(),
           category: category.value.trim(),
           colour: colour.value.trim() || null,
           unit_cost: parseFloat(cost.value),
-          selling_price: parseFloat(price.value),
+          selling_price: size > 0 ? Math.round(wp / size * 100) / 100 : parseFloat(price.value),
+          whole_price: size > 0 ? wp : null,
           cut_price: k === 'accessory' ? 0 : parseFloat(cutPrice.value),
           length_mm: k === 'profile' && parseInt(lengthMm.value, 10) > 0 ? parseInt(lengthMm.value, 10) : null,
           reorder_level: parseFloat(reorder.value)
@@ -735,7 +790,7 @@
       }, e ? 'Product updated' : 'Product added') },
         h('div', { class: 'form-grid' },
           field('Type', kindSel), field('Product name', name), field('Category', category), datalist, fColour, colourList,
-          fCost, fPrice, fCut, fSheetW, fSheetH, fLength, fReorder, fOpening),
+          fCost, fWhole, fPrice, fCut, fSheetW, fSheetH, fLength, fReorder, fOpening),
         perLength,
         h('div', { class: 'form-actions' },
           h('button', { type: 'submit', class: 'btn btn-primary' }, e ? 'Save changes' : 'Add product'),
@@ -773,7 +828,11 @@
         return [
           h('div', {}, p.product_name, h('div', { class: 'muted' }, info)), p.category,
           h('span', { class: 'badge ' + (Number(p.stock_on_hand) === 0 ? 'bad' : low ? 'warn' : '') }, qtyUnit(p.stock_on_hand, k)),
-          priceUnit(p.unit_cost, k), priceUnit(p.selling_price, k), k === 'accessory' ? '\u2014' : priceUnit(p.cut_price, k), pct(margin),
+          priceUnit(p.unit_cost, k),
+          wholeSize(p) && wholePriceOf(p) > 0
+            ? h('div', {}, money(wholePriceOf(p)) + ' / ' + wholeWord(k, 1), h('div', { class: 'muted' }, priceUnit(p.selling_price, k)))
+            : priceUnit(p.selling_price, k),
+          k === 'accessory' ? '\u2014' : priceUnit(p.cut_price, k), pct(margin),
           money(p.stock_on_hand * p.unit_cost),
           h('div', { class: 'row-actions' },
             p.archived_at ? null : rowAction('Edit', '', function () { editing = p; showTab('inventory'); window.scrollTo(0, 0); }),
@@ -828,7 +887,7 @@
 
   function fetchReceipt(id) {
     return db.from('receipts')
-      .select('*, sales(qty_sold, unit_price, total_amount, detail, inventory(product_name, kind, colour)), ' + VOID_EMBED)
+      .select('*, sales(qty_sold, unit_price, total_amount, detail, whole_qty, whole_price, inventory(product_name, kind, colour)), ' + VOID_EMBED)
       .eq('id', id).single().then(must);
   }
 
@@ -845,7 +904,10 @@
       dateLine: fmtDate(r.created_at),
       who: [r.customer_name || 'Walk-in customer', r.customer_phone, r.customer_email].filter(Boolean),
       lines: (r.sales || []).map(function (s) {
-        return { name: s.inventory ? productName(s.inventory) : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount, kind: s.inventory ? s.inventory.kind : null };
+        var k = s.inventory ? s.inventory.kind : null;
+        return { name: s.inventory ? productName(s.inventory) : 'Item', detail: s.detail, qty: s.qty_sold, price: s.unit_price, amount: s.total_amount, kind: k,
+          qtyText: s.whole_qty ? lineQtyText(s.qty_sold, k, s.whole_qty) : null,
+          priceText: s.whole_qty ? linePriceText(s.unit_price, k, s.whole_qty, s.whole_price) : null };
       }).concat(deliveryLine(r.delivery_fee)),
       total: r.total_amount,
       footer: ['Thank you for your business. Please keep this receipt as proof of purchase.'],
@@ -993,7 +1055,8 @@
 
     var rows = lines.map(function (s) {
       var k = s.inventory ? s.inventory.kind : null;
-      return [itemLabel(s.inventory ? productName(s.inventory) : '\u2014', s.detail), qtyUnit(s.qty_sold, k), priceUnit(s.unit_price, k), money(s.total_amount)];
+      return [itemLabel(s.inventory ? productName(s.inventory) : '\u2014', s.detail), lineQtyText(s.qty_sold, k, s.whole_qty),
+        linePriceText(s.unit_price, k, s.whole_qty, s.whole_price), money(s.total_amount)];
     }).concat(deliveryRow(r.delivery_fee));
     var totalRow = ['Total', '', '', money(r.total_amount)];
     totalRow.rowClass = 'total';
@@ -1086,9 +1149,9 @@
       function redrawCart() {
         var sum = 0;
         var rows = cart.map(function (c, i) {
-          var amount = Math.round(c.qty * c.price * 100) / 100;
+          var amount = lineAmount(c);
           sum += amount;
-          return [itemLabel(c.name, c.detail), qtyUnit(c.qty, c.kind), priceUnit(c.price, c.kind), money(amount),
+          return [itemLabel(c.name, c.detail), lineQtyText(c.qty, c.kind, c.whole_qty), linePriceText(c.price, c.kind, c.whole_qty, c.whole_price), money(amount),
             h('button', { type: 'button', class: 'btn btn-small', onclick: function () { cart.splice(i, 1); redrawCart(); } }, 'Remove')];
         });
         total.textContent = money(sum + (parseFloat(delivery.value) > 0 ? parseFloat(delivery.value) : 0));
@@ -1101,7 +1164,7 @@
         if (!cart.length) throw new Error('Add at least one item to the sale.');
         var fee = parseFloat(delivery.value) || 0;
         if (fee < 0) throw new Error('The delivery fee cannot be negative.');
-        var items = cart.map(function (c) { return { product_id: c.product_id, qty: c.qty, unit_price: c.price, detail: c.detail }; });
+        var items = cart.map(function (c) { return { product_id: c.product_id, qty: c.qty, unit_price: c.price, detail: c.detail, whole_qty: c.whole_qty, whole_price: c.whole_price }; });
         return db.rpc('record_sale_receipt', {
           p_items: items, p_customer: customer.value, p_phone: phone.value, p_email: email.value, p_delivery_fee: fee
         }).then(must).then(function (id) {
@@ -2286,7 +2349,7 @@
 
   function fetchQuote(id) {
     return db.from('quotes')
-      .select('*, quote_items(description, detail, qty, unit_price, total_amount, inventory(kind))')
+      .select('*, quote_items(description, detail, qty, unit_price, total_amount, whole_qty, whole_price, inventory(kind))')
       .eq('id', id).single().then(must);
   }
 
@@ -2301,7 +2364,10 @@
       dateLine: 'Valid until ' + validText(q.valid_until),
       who: [q.customer_name || 'Customer', q.customer_phone, q.customer_email].filter(Boolean),
       lines: (q.quote_items || []).map(function (i) {
-        return { name: i.description, detail: i.detail, qty: i.qty, price: i.unit_price, amount: i.total_amount, kind: i.inventory ? i.inventory.kind : null };
+        var k = i.inventory ? i.inventory.kind : null;
+        return { name: i.description, detail: i.detail, qty: i.qty, price: i.unit_price, amount: i.total_amount, kind: k,
+          qtyText: i.whole_qty ? lineQtyText(i.qty, k, i.whole_qty) : null,
+          priceText: i.whole_qty ? linePriceText(i.unit_price, k, i.whole_qty, i.whole_price) : null };
       }).concat(deliveryLine(q.delivery_fee)),
       total: q.total_amount,
       footer: footer,
@@ -2323,7 +2389,7 @@
     var isOpen = q.status === 'open';
     var rows = (q.quote_items || []).map(function (i) {
       var k = i.inventory ? i.inventory.kind : null;
-      return [itemLabel(i.description, i.detail), qtyUnit(i.qty, k), priceUnit(i.unit_price, k), money(i.total_amount)];
+      return [itemLabel(i.description, i.detail), lineQtyText(i.qty, k, i.whole_qty), linePriceText(i.unit_price, k, i.whole_qty, i.whole_price), money(i.total_amount)];
     }).concat(deliveryRow(q.delivery_fee));
     var totalRow = ['Total', '', '', money(q.total_amount)];
     totalRow.rowClass = 'total';
@@ -2422,9 +2488,9 @@
       function redraw() {
         var sum = 0;
         var rows = quoteItems.map(function (c, i) {
-          var amount = Math.round(c.qty * c.price * 100) / 100;
+          var amount = lineAmount(c);
           sum += amount;
-          return [itemLabel(c.name, c.detail), qtyUnit(c.qty, c.kind), priceUnit(c.price, c.kind), money(amount),
+          return [itemLabel(c.name, c.detail), lineQtyText(c.qty, c.kind, c.whole_qty), linePriceText(c.price, c.kind, c.whole_qty, c.whole_price), money(amount),
             h('button', { type: 'button', class: 'btn btn-small', onclick: function () { quoteItems.splice(i, 1); redraw(); } }, 'Remove')];
         });
         total.textContent = money(sum + (parseFloat(delivery.value) > 0 ? parseFloat(delivery.value) : 0));
@@ -2437,7 +2503,7 @@
         if (!quoteItems.length) throw new Error('Add at least one item to the quote.');
         var fee = parseFloat(delivery.value) || 0;
         if (fee < 0) throw new Error('The delivery fee cannot be negative.');
-        var items = quoteItems.map(function (c) { return { product_id: c.product_id, qty: c.qty, unit_price: c.price, detail: c.detail }; });
+        var items = quoteItems.map(function (c) { return { product_id: c.product_id, qty: c.qty, unit_price: c.price, detail: c.detail, whole_qty: c.whole_qty, whole_price: c.whole_price }; });
         return db.rpc('create_quote', {
           p_items: items, p_customer: customer.value, p_phone: phone.value, p_email: email.value,
           p_valid_days: parseInt(days.value, 10), p_notes: notes.value, p_lead_id: quoteDraft.leadId, p_delivery_fee: fee
